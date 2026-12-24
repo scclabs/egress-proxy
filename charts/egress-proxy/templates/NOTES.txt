@@ -1,4 +1,19 @@
-egress-proxy {{ .Chart.Version }} (scaffold)
+egress-proxy {{ .Chart.Version }} deployed to namespace {{ include "egress-proxy.namespace" . }}.
 
-See docs/architecture.md and docs/implementation-plan.md for Phase 1 (public proxy)
-and Phase 2 (injector webhook) rollout templates.
+Cluster profile:
+  - publicProxy.enabled:     {{ .Values.publicProxy.enabled }}
+  - injector.defaultEnabled: {{ .Values.injector.defaultEnabled }}
+{{- $url := include "egress-proxy.effectiveDefaultProxyURL" . }}
+{{- if $url }}
+  - defaultProxyURL:         {{ $url }}
+{{- else }}
+  - defaultProxyURL:         <none> (direct-internet / RTX cluster mode)
+{{- end }}
+
+Workload labels (two-label orthogonal contract):
+  - egress-proxy.scclabs.dev/inject: "true" | "false"  (Namespace or Pod switch)
+  - egress-proxy.scclabs.dev/proxy:  "platform" | "<EgressProxyName>"
+
+Quick check:
+  kubectl -n {{ include "egress-proxy.namespace" . }} get deploy,svc,pods
+  kubectl get eproxy -A

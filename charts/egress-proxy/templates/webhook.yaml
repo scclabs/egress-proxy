@@ -8,6 +8,7 @@
 {{- fail "webhook.certManager.issuerRef.name is required when webhook.certManager.enabled is true" }}
 {{- end }}
 {{- $certName := default (printf "%s-serving-cert" $fullname) .Values.webhook.certManager.certificateName }}
+{{- $exemptList := splitList "," (include "egress-proxy.effectiveExemptNamespaces" .) }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -70,19 +71,25 @@ webhooks:
     timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
     reinvocationPolicy: IfNeeded
     sideEffects: None
-    # IMPORTANT: Only exclude hard-exempt system namespaces here. Never exclude
-    # tenant namespaces labeled inject=false, so individual opt-in Pods inside
-    # disabled namespaces still reach the mutating webhook.
-    {{- if .Values.injector.exemptNamespaces }}
+    # IMPORTANT: Only exclude hard-exempt system namespaces and namespaces labeled
+    # egress-proxy.scclabs.dev/exempt=true. Never exclude tenant namespaces labeled
+    # inject=false, so individual opt-in Pods inside disabled namespaces still reach the webhook.
     namespaceSelector:
       matchExpressions:
+        - key: egress-proxy.scclabs.dev/exempt
+          operator: NotIn
+          values:
+            - "true"
+        {{- if $exemptList }}
         - key: kubernetes.io/metadata.name
           operator: NotIn
           values:
-            {{- range .Values.injector.exemptNamespaces }}
+            {{- range $exemptList }}
+            {{- if . }}
             - {{ . | quote }}
             {{- end }}
-    {{- end }}
+            {{- end }}
+        {{- end }}
     # Skip explicitly opted-out Pods and managed proxy Pods directly at kube-apiserver.
     objectSelector:
       matchExpressions:

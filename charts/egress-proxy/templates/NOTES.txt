@@ -7,13 +7,23 @@ Cluster profile:
 {{- if $url }}
   - defaultProxyURL:         {{ $url }}
 {{- else }}
-  - defaultProxyURL:         <none> (direct-internet / RTX cluster mode)
+  - defaultProxyURL:         <none> (direct-egress cluster mode)
+{{- end }}
+{{- if and .Values.webhook.enabled (not .Values.webhook.certManager.enabled) (not .Values.webhook.caBundle) }}
+
+WARNING: webhook.certManager.enabled=false and webhook.caBundle is empty.
+Ensure Secret "{{ .Values.webhook.secretName }}" exists in namespace "{{ include "egress-proxy.namespace" . }}" and configure webhook.caBundle.
+{{- end }}
+{{- if not .Values.injector.tenantProxyNodeSelector }}
+
+NOTICE: injector.tenantProxyNodeSelector is empty. On heterogeneous GPU clusters, pin managed tenant proxies to internet-capable CPU nodes via injector.tenantProxyNodeSelector.
 {{- end }}
 
 Workload labels (two-label orthogonal contract):
   - egress-proxy.scclabs.dev/inject: "true" | "false"  (Namespace or Pod switch)
   - egress-proxy.scclabs.dev/proxy:  "platform" | "<EgressProxyName>"
+  - egress-proxy.scclabs.dev/exempt: "true"            (Namespace hard-exempt opt-out)
 
 Quick check:
-  kubectl -n {{ include "egress-proxy.namespace" . }} get deploy,svc,pods
+  kubectl -n {{ include "egress-proxy.namespace" . }} get deploy,svc,pdb,pods
   kubectl get eproxy -A

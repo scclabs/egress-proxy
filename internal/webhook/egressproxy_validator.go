@@ -15,36 +15,48 @@ limitations under the License.
 */
 
 // Package webhook implements admission validation for EgressProxy CRs and
-// protocol-neutral proxy environment mutation for Pods.
+// zero-allocation protocol-neutral proxy environment mutation for Pods.
 package webhook
 
 import (
 	"context"
 	"fmt"
-	"path"
 	"strings"
+	"sync"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	v1alpha1 "github.com/scclabs/egress-proxy/api/v1alpha1"
-	"github.com/scclabs/egress-proxy/internal/config"
+	"github.com/scclabs/egress-proxy/internal/engine"
 	"github.com/scclabs/egress-proxy/internal/metrics"
 )
 
-const (
-	// ValidateEgressProxyPath is the webhook HTTP path registered by controller-runtime.
-	ValidateEgressProxyPath = "/validate-egress-proxy-scclabs-dev-v1alpha1-egressproxy"
-	minUnprivilegedPort     = 1024
-	maxTCPPort              = 65535
-)
+const defaultReservationTTL = 2 * time.Second
 
-// EgressProxyValidator validates EgressProxy resources on create and update.
+var maxEmptyDirSizeLimit = resource.MustParse(engine.MaxEmptyDirSizeLimit)
+
+type inFlightDefault struct {
+	name      string
+	expiresAt time.Time
+}
+
+// EgressProxyValidator validates EgressProxy resources on CREATE and UPDATE.
+// Static single-object invariants are enforced natively by CRD OpenAPI/CEL;
+// this webhook enforces cross-object uniqueness (via uncached APIReader +
+// bounded per-namespace in-flight serialization against concurrent TOCTOU races),
+// deep anti-SSRF URL validation, image registry allowlists, and resource guardrails.
 type EgressProxyValidator struct {
-	Client client.Reader
+	// Reader should be mgr.GetAPIReader() so unique-default checks do not suffer informer cache lag.
+	Reader client.Reader
+	Config *engine.CompiledConfig
+
+	defaultMu sync.Mutex
+	inFlight  map[string]inFlightDefault
 }
 
 var _ admission.Validator[*v1alpha1.EgressProxy] = &EgressProxyValidator{}
@@ -83,11 +95,11 @@ func (v *EgressProxyValidator) validate(ctx context.Context, ep *v1alpha1.Egress
 	var errs field.ErrorList
 
 	metaName := field.NewPath("metadata", "name")
-	if config.IsReservedProxyName(ep.Name) {
+	if engine.IsReservedProxyName(ep.Name) {
 		errs = append(errs, field.Invalid(metaName, ep.Name, "name is reserved and cannot be used for an EgressProxy"))
 	}
-	if len(ep.Name) > config.MaxEgressProxyNameLength {
-		errs = append(errs, field.TooLong(metaName, ep.Name, config.MaxEgressProxyNameLength))
+	if len(ep.Name) > v1alpha1.MaxEgressProxyNameLength {
+		errs = append(errs, field.TooLong(metaName, ep.Name, v1alpha1.MaxEgressProxyNameLength))
 	}
 
 	specPath := field.NewPath("spec")
@@ -101,117 +113,178 @@ func (v *EgressProxyValidator) validate(ctx context.Context, ep *v1alpha1.Egress
 	}
 
 	if hasWorkload {
-		errs = append(errs, validateWorkloadSpec(specPath.Child("workload"), ep.Spec.Workload)...)
+		errs = append(errs, v.validateWorkload(specPath.Child("workload"), ep.Spec.Workload)...)
 	}
 	if hasExternal {
-		errs = append(errs, validateExternalSpec(specPath.Child("external"), ep.Spec.External)...)
-	}
-
-	if ep.Spec.Default && v.Client != nil {
-		list := &v1alpha1.EgressProxyList{}
-		if err := v.Client.List(ctx, list, client.InNamespace(ep.Namespace)); err != nil {
-			return nil, fmt.Errorf("list EgressProxy resources in namespace %s: %w", ep.Namespace, err)
-		}
-		for i := range list.Items {
-			other := &list.Items[i]
-			if other.Name == ep.Name || !other.DeletionTimestamp.IsZero() {
-				continue
-			}
-			if other.Spec.Default {
-				errs = append(errs, field.Invalid(
-					specPath.Child("default"), true,
-					fmt.Sprintf("namespace %q already has a default EgressProxy %q", ep.Namespace, other.Name),
-				))
-				break
-			}
-		}
+		errs = append(errs, validateExternal(specPath.Child("external"), ep.Spec.External)...)
 	}
 
 	if len(errs) > 0 {
 		return nil, errs.ToAggregate()
 	}
+
+	if ep.Spec.Default && v.Reader != nil {
+		if err := v.checkAndReserveUniqueDefault(ctx, ep, specPath); err != nil {
+			return nil, err
+		}
+	}
+
 	return nil, nil
 }
 
-func validateWorkloadSpec(base *field.Path, w *v1alpha1.ProxyWorkloadSpec) field.ErrorList {
+func (v *EgressProxyValidator) checkAndReserveUniqueDefault(
+	ctx context.Context, ep *v1alpha1.EgressProxy, specPath *field.Path,
+) error {
+	v.defaultMu.Lock()
+	defer v.defaultMu.Unlock()
+
+	now := time.Now()
+	if v.inFlight != nil {
+		for ns, entry := range v.inFlight {
+			if !now.Before(entry.expiresAt) {
+				delete(v.inFlight, ns)
+			}
+		}
+		if entry, ok := v.inFlight[ep.Namespace]; ok && entry.name != ep.Name {
+			return field.ErrorList{field.Invalid(
+				specPath.Child("default"), true,
+				fmt.Sprintf("namespace %q already has an in-flight default EgressProxy %q", ep.Namespace, entry.name),
+			)}.ToAggregate()
+		}
+	}
+
+	list := &v1alpha1.EgressProxyList{}
+	if err := v.Reader.List(ctx, list, client.InNamespace(ep.Namespace)); err != nil {
+		return fmt.Errorf("list EgressProxy resources in namespace %s: %w", ep.Namespace, err)
+	}
+	for i := range list.Items {
+		other := &list.Items[i]
+		if other.Name == ep.Name || !other.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if other.Spec.Default {
+			return field.ErrorList{field.Invalid(
+				specPath.Child("default"), true,
+				fmt.Sprintf("namespace %q already has a default EgressProxy %q", ep.Namespace, other.Name),
+			)}.ToAggregate()
+		}
+	}
+
+	if !isDryRunAdmission(ctx) {
+		if v.inFlight == nil {
+			v.inFlight = make(map[string]inFlightDefault)
+		}
+		v.inFlight[ep.Namespace] = inFlightDefault{
+			name:      ep.Name,
+			expiresAt: now.Add(defaultReservationTTL),
+		}
+	}
+	return nil
+}
+
+func isDryRunAdmission(ctx context.Context) bool {
+	req, err := admission.RequestFromContext(ctx)
+	return err == nil && req.DryRun != nil && *req.DryRun
+}
+
+func (v *EgressProxyValidator) validateWorkload(base *field.Path, w *v1alpha1.ProxyWorkloadSpec) field.ErrorList {
 	var errs field.ErrorList
-	if strings.TrimSpace(w.Image) == "" {
-		errs = append(errs, field.Required(base.Child("image"), "image must be non-empty"))
-	}
-	if w.ProxyPort < minUnprivilegedPort || w.ProxyPort > maxTCPPort {
-		errs = append(errs, field.Invalid(base.Child("proxyPort"), w.ProxyPort, "proxyPort must be an unprivileged port in [1024, 65535]"))
-	}
-	seenPortNames := map[string]struct{}{config.PrimaryPortName: {}}
-	seenPorts := map[int32]struct{}{w.ProxyPort: {}}
-	for i, p := range w.ExtraPorts {
-		pPath := base.Child("extraPorts").Index(i)
-		if p.Port < minUnprivilegedPort || p.Port > maxTCPPort {
-			errs = append(errs, field.Invalid(pPath.Child("port"), p.Port, "extra port must be in [1024, 65535]"))
-		}
-		if _, dup := seenPortNames[p.Name]; dup {
-			errs = append(errs, field.Duplicate(pPath.Child("name"), p.Name))
-		}
-		seenPortNames[p.Name] = struct{}{}
-		if _, dup := seenPorts[p.Port]; dup {
-			errs = append(errs, field.Duplicate(pPath.Child("port"), p.Port))
-		}
-		seenPorts[p.Port] = struct{}{}
-	}
-	if w.RunAsUser != nil && *w.RunAsUser <= 0 {
-		errs = append(errs, field.Invalid(base.Child("runAsUser"), *w.RunAsUser, "runAsUser must be non-root (> 0)"))
-	}
-	if w.RunAsGroup != nil && *w.RunAsGroup <= 0 {
-		errs = append(errs, field.Invalid(base.Child("runAsGroup"), *w.RunAsGroup, "runAsGroup must be non-root (> 0)"))
-	}
-	for i, e := range w.Env {
-		if config.IsForbiddenEnvName(e.Name) {
-			errs = append(errs, field.Invalid(base.Child("env").Index(i).Child("name"), e.Name, "dynamic loader override variables are forbidden"))
+
+	if v.Config != nil && len(v.Config.AllowedImageRegistries) > 0 {
+		if err := engine.ValidateImageAllowed(w.Image, v.Config.AllowedImageRegistries); err != nil {
+			errs = append(errs, field.Invalid(base.Child("image"), w.Image, err.Error()))
 		}
 	}
-	seenMountPaths := make(map[string]struct{}, len(w.Volumes))
+
 	for i, vol := range w.Volumes {
-		vPath := base.Child("volumes").Index(i)
-		sources := 0
-		if strings.TrimSpace(vol.SecretName) != "" {
-			sources++
+		if vol.EmptyDir != nil && vol.EmptyDir.SizeLimit != nil {
+			slPath := base.Child("volumes").Index(i).Child("emptyDir", "sizeLimit")
+			if vol.EmptyDir.SizeLimit.Sign() <= 0 {
+				errs = append(errs, field.Invalid(slPath, vol.EmptyDir.SizeLimit.String(), "emptyDir sizeLimit must be positive"))
+			} else if vol.EmptyDir.SizeLimit.Cmp(maxEmptyDirSizeLimit) > 0 {
+				errs = append(errs, field.Invalid(slPath, vol.EmptyDir.SizeLimit.String(),
+					fmt.Sprintf("emptyDir sizeLimit must not exceed %s", maxEmptyDirSizeLimit.String())))
+			}
 		}
-		if strings.TrimSpace(vol.ConfigMapName) != "" {
-			sources++
+	}
+
+	if w.Resources != nil {
+		errs = append(errs, v.validateResources(base.Child("resources"), w.Resources)...)
+	}
+
+	return errs
+}
+
+func (v *EgressProxyValidator) validateResources(base *field.Path, res *v1alpha1.ProxyResources) field.ErrorList {
+	var errs field.ErrorList
+
+	maxCPU := resource.MustParse(engine.DefaultTenantProxyMaxCPU)
+	maxMem := resource.MustParse(engine.DefaultTenantProxyMaxMemory)
+	maxEph := resource.MustParse(engine.DefaultTenantProxyMaxEphemeralStorage)
+	if v.Config != nil {
+		maxCPU = v.Config.TenantProxyMaxCPU
+		maxMem = v.Config.TenantProxyMaxMemory
+		maxEph = v.Config.TenantProxyMaxEphemeralStorage
+	}
+
+	checkQty := func(p *field.Path, q *resource.Quantity, ceiling resource.Quantity) {
+		if q == nil {
+			return
 		}
-		if vol.EmptyDir != nil {
-			sources++
+		if q.Sign() <= 0 {
+			errs = append(errs, field.Invalid(p, q.String(), "resource quantity must be positive"))
+			return
 		}
-		if sources != 1 {
-			errs = append(errs, field.Invalid(vPath, vol.Name, "volume must specify exactly one of secretName, configMapName, or emptyDir"))
+		if q.Cmp(ceiling) > 0 {
+			errs = append(errs, field.Invalid(p, q.String(), fmt.Sprintf("exceeds maximum allowed tenant proxy resource %s", ceiling.String())))
 		}
-		mp := strings.TrimSpace(vol.MountPath)
-		if !strings.HasPrefix(mp, "/") || mp == "/" || path.Clean(mp) != mp {
-			errs = append(errs, field.Invalid(vPath.Child("mountPath"), vol.MountPath, "mountPath must be a clean non-root absolute path"))
+	}
+
+	if res.Requests != nil {
+		checkQty(base.Child("requests", "cpu"), res.Requests.CPU, maxCPU)
+		checkQty(base.Child("requests", "memory"), res.Requests.Memory, maxMem)
+		checkQty(base.Child("requests", "ephemeral-storage"), res.Requests.EphemeralStorage, maxEph)
+	}
+	if res.Limits != nil {
+		checkQty(base.Child("limits", "cpu"), res.Limits.CPU, maxCPU)
+		checkQty(base.Child("limits", "memory"), res.Limits.Memory, maxMem)
+		checkQty(base.Child("limits", "ephemeral-storage"), res.Limits.EphemeralStorage, maxEph)
+	}
+	if res.Requests != nil && res.Limits != nil {
+		if res.Requests.CPU != nil && res.Limits.CPU != nil && res.Requests.CPU.Cmp(*res.Limits.CPU) > 0 {
+			errs = append(errs, field.Invalid(base.Child("requests", "cpu"), res.Requests.CPU.String(), "cpu request cannot exceed cpu limit"))
 		}
-		if _, dup := seenMountPaths[mp]; dup {
-			errs = append(errs, field.Duplicate(vPath.Child("mountPath"), vol.MountPath))
+		if res.Requests.Memory != nil && res.Limits.Memory != nil && res.Requests.Memory.Cmp(*res.Limits.Memory) > 0 {
+			errs = append(errs, field.Invalid(base.Child("requests", "memory"), res.Requests.Memory.String(), "memory request cannot exceed memory limit"))
 		}
-		seenMountPaths[mp] = struct{}{}
+		if res.Requests.EphemeralStorage != nil && res.Limits.EphemeralStorage != nil &&
+			res.Requests.EphemeralStorage.Cmp(*res.Limits.EphemeralStorage) > 0 {
+			errs = append(errs, field.Invalid(base.Child("requests", "ephemeral-storage"), res.Requests.EphemeralStorage.String(), "ephemeral-storage request cannot exceed limit"))
+		}
 	}
 	return errs
 }
 
-func validateExternalSpec(base *field.Path, ext *v1alpha1.ExternalProxySpec) field.ErrorList {
+func validateExternal(base *field.Path, ext *v1alpha1.ExternalProxySpec) field.ErrorList {
 	var errs field.ErrorList
 	httpURL := strings.TrimSpace(ext.HTTPProxy)
 	httpsURL := strings.TrimSpace(ext.HTTPSProxy)
 	hasSecret := ext.AuthSecretRef != nil && strings.TrimSpace(ext.AuthSecretRef.Name) != ""
-	if httpURL == "" && !hasSecret {
-		errs = append(errs, field.Required(base.Child("httpProxy"), "httpProxy or authSecretRef must be provided"))
+
+	if (httpURL != "") == hasSecret {
+		errs = append(errs, field.Invalid(base, "", "external must specify either httpProxy or authSecretRef, not both"))
+	}
+	if hasSecret && httpsURL != "" {
+		errs = append(errs, field.Invalid(base.Child("httpsProxy"), engine.SanitizeProxyURL(httpsURL), "httpsProxy cannot be combined with authSecretRef"))
 	}
 	if httpURL != "" {
-		if err := config.ValidateProxyURL(httpURL); err != nil {
-			errs = append(errs, field.Invalid(base.Child("httpProxy"), config.SanitizeProxyURL(httpURL), err.Error()))
+		if err := engine.ValidateProxyURL(httpURL, false); err != nil {
+			errs = append(errs, field.Invalid(base.Child("httpProxy"), engine.SanitizeProxyURL(httpURL), err.Error()))
 		}
 	}
 	if httpsURL != "" {
-		if err := config.ValidateProxyURL(httpsURL); err != nil {
-			errs = append(errs, field.Invalid(base.Child("httpsProxy"), config.SanitizeProxyURL(httpsURL), err.Error()))
+		if err := engine.ValidateProxyURL(httpsURL, false); err != nil {
+			errs = append(errs, field.Invalid(base.Child("httpsProxy"), engine.SanitizeProxyURL(httpsURL), err.Error()))
 		}
 	}
 	return errs

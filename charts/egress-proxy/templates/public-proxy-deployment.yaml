@@ -10,7 +10,9 @@ metadata:
     app.kubernetes.io/component: public-proxy
     {{- include "egress-proxy.labels" . | nindent 4 }}
 spec:
+  {{- if not .Values.publicProxy.hpa.enabled }}
   replicas: {{ .Values.publicProxy.replicas }}
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/component: public-proxy
@@ -26,6 +28,7 @@ spec:
         checksum/squid-config: {{ include (print $.Template.BasePath "/public-proxy-configmap.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
+      enableServiceLinks: false
       {{- with .Values.publicProxy.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -34,7 +37,7 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if gt (int .Values.publicProxy.replicas) 1 }}
+      {{- if or .Values.publicProxy.hpa.enabled (gt (int .Values.publicProxy.replicas) 1) }}
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
@@ -62,6 +65,10 @@ spec:
             - name: http-proxy
               containerPort: {{ .Values.publicProxy.service.port }}
               protocol: TCP
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]
           readinessProbe:
             tcpSocket:
               port: http-proxy
@@ -96,10 +103,12 @@ spec:
           configMap:
             name: {{ $name }}-config
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 128Mi
         - name: spool
-          emptyDir: {}
-      terminationGracePeriodSeconds: 15
+          emptyDir:
+            sizeLimit: 128Mi
+      terminationGracePeriodSeconds: 20
 ---
 apiVersion: v1
 kind: Service
@@ -120,4 +129,46 @@ spec:
       protocol: TCP
       port: {{ .Values.publicProxy.service.port }}
       targetPort: http-proxy
+{{- if and .Values.publicProxy.pdb.enabled (or .Values.publicProxy.hpa.enabled (gt (int .Values.publicProxy.replicas) 1)) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/component: public-proxy
+    {{- include "egress-proxy.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.publicProxy.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: public-proxy
+      {{- include "egress-proxy.selectorLabels" . | nindent 6 }}
+{{- end }}
+{{- if .Values.publicProxy.hpa.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/component: public-proxy
+    {{- include "egress-proxy.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $name }}
+  minReplicas: {{ .Values.publicProxy.hpa.minReplicas }}
+  maxReplicas: {{ .Values.publicProxy.hpa.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.publicProxy.hpa.targetCPUUtilizationPercentage }}
+{{- end }}
 {{- end }}

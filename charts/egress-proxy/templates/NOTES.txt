@@ -1,0 +1,4 @@
+egress-proxy {{ .Chart.Version }} (scaffold)
+
+See docs/architecture.md and docs/implementation-plan.md for Phase 1 (public proxy)
+and Phase 2 (injector webhook) rollout templates.

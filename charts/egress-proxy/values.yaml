@@ -1,0 +1,77 @@
+# Default values for egress-proxy (v2 scaffold; templates land in Phase 1 & Phase 2).
+#
+# Cluster profile examples:
+#   - H/B air-gapped GPU cluster:  publicProxy.enabled=true,  injector.defaultEnabled=true
+#   - RTX direct-internet cluster: publicProxy.enabled=false, injector.defaultEnabled=false
+
+# Layer 1: Optional cluster-wide public forward proxy (regular internet only).
+publicProxy:
+  enabled: false
+  replicas: 2
+  image:
+    repository: ubuntu/squid
+    tag: "5.9-24.04_beta"
+    pullPolicy: IfNotPresent
+  service:
+    port: 3128
+    # Must stay Cluster so air-gapped GPU nodes reach CPU-hosted proxy pods.
+    internalTrafficPolicy: Cluster
+  nodeSelector:
+    network.scclabs.dev/egress: internet
+  allowedConnectPorts:
+    - 443
+  blockedInternalCIDRs: []
+  networkPolicy:
+    enabled: true
+    allowedClientNamespaceSelector: {}
+
+# Operator: EgressProxy Controller + Pod Mutating / CRD Validating Webhook (Phase 2).
+injector:
+  enabled: false
+  replicas: 2
+  image:
+    repository: ghcr.io/scclabs/egress-proxy
+    tag: ""
+    pullPolicy: IfNotPresent
+  failurePolicy: Ignore
+  nodeSelector:
+    network.scclabs.dev/egress: internet
+  # Default namespace injection switch when neither NS label nor default EgressProxy.spec.autoInject is set.
+  # Set true on H/B air-gapped clusters, false on RTX direct-internet clusters.
+  defaultEnabled: false
+  # Override public proxy URL when using an external cluster proxy instead of publicProxy.enabled=true.
+  defaultProxyURL: ""
+  # NodeSelector enforced onto EgressProxy.spec.workload managed Deployments.
+  tenantProxyNodeSelector:
+    network.scclabs.dev/egress: internet
+  # Auto-create per-EgressProxy anti-SSRF NetworkPolicy (<name>-netpol).
+  tenantProxyNetworkPolicy:
+    enabled: true
+    ciliumNodeLocalDNS: false
+  exemptNamespaces:
+    - kube-system
+    - kube-public
+    - kube-node-lease
+    - egress-proxy-system
+    - devbox-system
+    - sshgw-system
+    - harbor
+  mandatoryNoProxy:
+    - localhost
+    - 127.0.0.1
+    - "::1"
+    - .svc
+    - .svc.cluster.local
+    - .cluster.local
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 100.64.0.0/10
+    - 169.254.0.0/16
+  # Additional in-cluster mirrors/services (Harbor, internal PyPI/HF mirror) appended to mandatoryNoProxy.
+  extraMandatoryNoProxy: []
+  certManager:
+    enabled: true
+    issuerRef:
+      kind: ClusterIssuer
+      name: selfsigned-issuer

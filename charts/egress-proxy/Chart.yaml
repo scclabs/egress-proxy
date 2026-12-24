@@ -1,0 +1,24 @@
+apiVersion: v2
+name: egress-proxy
+description: >-
+  面向多租户异构 GPU 集群（无公网 H/B & 直连 RTX）的 Kubernetes 双层出口代理与
+  协议中立注入算子，支持可选平台公共代理（Squid）与 EgressProxy 租户托管 CRD。
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.28.0-0"
+keywords:
+  - egress-proxy
+  - gpu
+  - proxy-injector
+  - squid
+  - operator
+  - multi-tenant
+home: https://github.com/scclabs/egress-proxy
+sources:
+  - https://github.com/scclabs/egress-proxy
+maintainers:
+  - name: scclabs
+annotations:
+  egress-proxy.scclabs.dev/api-group: egress-proxy.scclabs.dev
+  org.opencontainers.image.source: https://github.com/scclabs/egress-proxy

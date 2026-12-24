@@ -1,0 +1,78 @@
+{{- if .Values.publicProxy.enabled }}
+{{- $name := include "egress-proxy.publicProxyName" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-config
+  namespace: {{ include "egress-proxy.namespace" . }}
+  labels:
+    app.kubernetes.io/component: public-proxy
+    {{- include "egress-proxy.labels" . | nindent 4 }}
+data:
+  squid.conf: |
+    # Hardened stateless forward HTTP/HTTPS proxy (regular internet only).
+    http_port {{ .Values.publicProxy.service.port }}
+    pid_filename /tmp/squid.pid
+    coredump_dir /tmp
+    pinger_enable off
+
+    # Disable all caching to prevent cross-tenant data leakage or cache poisoning.
+    cache deny all
+    cache_mem 0 MB
+
+    # Structured JSON access log to stdout for compliance audit.
+    logformat json {"ts":"%ts.%03tu","src":"%>a","method":"%rm","target":"%ru","status":%>Hs,"bytes":%<st,"ms":%tr,"hier":"%Sh/%<a"}
+    access_log stdio:/dev/stdout json
+    cache_log stdio:/dev/stderr
+    cache_store_log none
+
+    # Connection and header hardening.
+    forwarded_for delete
+    via off
+    httpd_suppress_version_string on
+    max_filedescriptors 16384
+    shutdown_lifetime 5 seconds
+
+    # Allowed destination ports.
+    acl Safe_ports port 80
+    {{- range .Values.publicProxy.allowedConnectPorts }}
+    acl Safe_ports port {{ . }}
+    acl SSL_ports port {{ . }}
+    {{- end }}
+    acl CONNECT method CONNECT
+
+    # L7 anti-SSRF lock: block RFC1918, CGNAT (includes Alibaba IMDS 100.100.100.200),
+    # loopback, link-local (includes AWS/cloud IMDS 169.254.169.254), IPv6 ULA (includes fd00:ec2::254),
+    # and custom internal CIDRs. Avoid redundant subnets so Squid stays warning-free.
+    acl blocked_dst dst 0.0.0.0/8
+    acl blocked_dst dst 10.0.0.0/8
+    acl blocked_dst dst 100.64.0.0/10
+    acl blocked_dst dst 127.0.0.0/8
+    acl blocked_dst dst 169.254.0.0/16
+    acl blocked_dst dst 172.16.0.0/12
+    acl blocked_dst dst 192.168.0.0/16
+    acl blocked_dst dst 198.18.0.0/15
+    acl blocked_dst dst 240.0.0.0/4
+    acl blocked_dst dst ::1/128
+    acl blocked_dst dst 64:ff9b::/96
+    acl blocked_dst dst 64:ff9b:1::/48
+    acl blocked_dst dst 2002::/16
+    acl blocked_dst dst fc00::/7
+    acl blocked_dst dst fe80::/10
+    {{- range .Values.publicProxy.blockedInternalCIDRs }}
+    acl blocked_dst dst {{ . }}
+    {{- end }}
+    # Note: in Squid dstdomain, leading-dot entries match both the apex and all subdomains
+    # (.localhost covers localhost + *.localhost; .local covers *.local + *.cluster.local).
+    acl blocked_domain dstdomain .localhost .local .svc
+
+    # Per-client concurrent connection guardrail.
+    acl client_maxconn maxconn {{ .Values.publicProxy.maxClientConnections }}
+
+    http_access deny !Safe_ports
+    http_access deny CONNECT !SSL_ports
+    http_access deny blocked_domain
+    http_access deny blocked_dst
+    http_access deny client_maxconn
+    http_access allow all
+{{- end }}

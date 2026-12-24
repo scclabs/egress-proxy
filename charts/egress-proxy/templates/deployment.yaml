@@ -1,0 +1,139 @@
+{{- $fullname := include "egress-proxy.fullname" . }}
+{{- $ns := include "egress-proxy.namespace" . }}
+{{- $tag := default .Chart.AppVersion .Values.injector.image.tag }}
+{{- $defaultProxyURL := include "egress-proxy.effectiveDefaultProxyURL" . }}
+{{- $nodeSelPairs := list }}
+{{- range $k, $v := .Values.injector.tenantProxyNodeSelector }}
+  {{- $nodeSelPairs = append $nodeSelPairs (printf "%s=%s" $k $v) }}
+{{- end }}
+{{- $nodeSelPairs = sortAlpha $nodeSelPairs }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-controller-manager
+  namespace: {{ $ns }}
+  labels:
+    control-plane: controller-manager
+    {{- include "egress-proxy.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.injector.replicas }}
+  selector:
+    matchLabels:
+      control-plane: controller-manager
+      {{- include "egress-proxy.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        control-plane: controller-manager
+        egress-proxy.scclabs.dev/inject: "false"
+        {{- include "egress-proxy.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "egress-proxy.serviceAccountName" . }}
+      {{- with .Values.injector.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.injector.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.injector.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: manager
+          image: {{ printf "%s:%s" .Values.injector.image.repository $tag | quote }}
+          imagePullPolicy: {{ .Values.injector.image.pullPolicy }}
+          args:
+            - {{ printf "--leader-elect=%t" .Values.injector.leaderElection | quote }}
+            - {{ printf "--health-probe-bind-address=:8081" | quote }}
+            {{- if .Values.metrics.enabled }}
+            - {{ printf "--metrics-bind-address=:%d" (int .Values.metrics.port) | quote }}
+            {{- else }}
+            - "--metrics-bind-address=0"
+            {{- end }}
+            {{- if .Values.webhook.enabled }}
+            - {{ printf "--webhook-port=%d" (int .Values.webhook.port) | quote }}
+            - "--webhook-cert-path=/tmp/k8s-webhook-server/serving-certs"
+            {{- else }}
+            - "--webhook-port=-1"
+            {{- end }}
+            - {{ printf "--default-inject-enabled=%t" .Values.injector.defaultEnabled | quote }}
+            {{- if $defaultProxyURL }}
+            - {{ printf "--default-proxy-url=%s" $defaultProxyURL | quote }}
+            {{- end }}
+            {{- if .Values.injector.mandatoryNoProxy }}
+            - {{ printf "--mandatory-no-proxy=%s" (join "," .Values.injector.mandatoryNoProxy) | quote }}
+            {{- end }}
+            {{- if .Values.injector.extraMandatoryNoProxy }}
+            - {{ printf "--extra-mandatory-no-proxy=%s" (join "," .Values.injector.extraMandatoryNoProxy) | quote }}
+            {{- end }}
+            {{- if .Values.injector.exemptNamespaces }}
+            - {{ printf "--exempt-namespaces=%s" (join "," .Values.injector.exemptNamespaces) | quote }}
+            {{- end }}
+            {{- if $nodeSelPairs }}
+            - {{ printf "--tenant-proxy-node-selector=%s" (join "," $nodeSelPairs) | quote }}
+            {{- end }}
+            - {{ printf "--enable-tenant-proxy-network-policy=%t" .Values.injector.tenantProxyNetworkPolicy.enabled | quote }}
+            {{- if .Values.injector.tenantProxyNetworkPolicy.blockedCIDRs }}
+            - {{ printf "--tenant-proxy-blocked-cidrs=%s" (join "," .Values.injector.tenantProxyNetworkPolicy.blockedCIDRs) | quote }}
+            {{- end }}
+            {{- if .Values.injector.skipInitContainers }}
+            - {{ printf "--skip-init-containers=%s" (join "," .Values.injector.skipInitContainers) | quote }}
+            {{- end }}
+          ports:
+            {{- if .Values.webhook.enabled }}
+            - name: webhook
+              containerPort: {{ .Values.webhook.port }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          {{- with .Values.injector.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if .Values.webhook.enabled }}
+          volumeMounts:
+            - name: cert
+              mountPath: /tmp/k8s-webhook-server/serving-certs
+              readOnly: true
+          {{- end }}
+      {{- if .Values.webhook.enabled }}
+      volumes:
+        - name: cert
+          secret:
+            secretName: {{ .Values.webhook.secretName }}
+      {{- end }}
+      terminationGracePeriodSeconds: 10

@@ -1,0 +1,71 @@
+{{- if and .Values.publicProxy.enabled .Values.publicProxy.networkPolicy.enabled }}
+{{- $name := include "egress-proxy.publicProxyName" . }}
+{{- $ns := include "egress-proxy.namespace" . }}
+{{- $exceptV4 := list "0.0.0.0/8" "10.0.0.0/8" "100.64.0.0/10" "100.100.100.200/32" "127.0.0.0/8" "169.254.0.0/16" "172.16.0.0/12" "192.168.0.0/16" "198.18.0.0/15" "240.0.0.0/4" }}
+{{- $exceptV6 := list "::1/128" "64:ff9b::/96" "64:ff9b:1::/48" "2002::/16" "fc00::/7" "fd00:ec2::254/128" "fe80::/10" }}
+{{- range .Values.publicProxy.blockedInternalCIDRs }}
+  {{- if contains ":" . }}
+    {{- $exceptV6 = append $exceptV6 . }}
+  {{- else }}
+    {{- $exceptV4 = append $exceptV4 . }}
+  {{- end }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-netpol
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/component: public-proxy
+    {{- include "egress-proxy.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: public-proxy
+      {{- include "egress-proxy.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            {{- toYaml (.Values.publicProxy.networkPolicy.allowedClientNamespaceSelector | default dict) | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.publicProxy.service.port }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchExpressions:
+              - key: k8s-app
+                operator: In
+                values:
+                  - kube-dns
+                  - coredns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- range ($exceptV4 | uniq | sortAlpha) }}
+              - {{ . | quote }}
+              {{- end }}
+    - to:
+        - ipBlock:
+            cidr: "::/0"
+            except:
+              {{- range ($exceptV6 | uniq | sortAlpha) }}
+              - {{ . | quote }}
+              {{- end }}
+{{- end }}

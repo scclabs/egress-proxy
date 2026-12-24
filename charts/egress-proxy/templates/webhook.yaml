@@ -1,0 +1,129 @@
+{{- if .Values.webhook.enabled }}
+{{- $ns := include "egress-proxy.namespace" . }}
+{{- $fullname := include "egress-proxy.fullname" . }}
+{{- $svcName := printf "%s-webhook-service" $fullname }}
+{{- $cmEnabled := .Values.webhook.certManager.enabled }}
+{{- $cmIssuer := .Values.webhook.certManager.issuerRef | default dict }}
+{{- if and $cmEnabled (not $cmIssuer.name) }}
+{{- fail "webhook.certManager.issuerRef.name is required when webhook.certManager.enabled is true" }}
+{{- end }}
+{{- $certName := default (printf "%s-serving-cert" $fullname) .Values.webhook.certManager.certificateName }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $svcName }}
+  namespace: {{ $ns }}
+  labels:
+    control-plane: controller-manager
+    {{- include "egress-proxy.labels" . | nindent 4 }}
+spec:
+  selector:
+    control-plane: controller-manager
+    {{- include "egress-proxy.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: webhook
+      port: 443
+      protocol: TCP
+      targetPort: {{ .Values.webhook.port }}
+{{- if $cmEnabled }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $certName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "egress-proxy.labels" . | nindent 4 }}
+spec:
+  secretName: {{ .Values.webhook.secretName }}
+  dnsNames:
+    - {{ printf "%s.%s.svc" $svcName $ns }}
+    - {{ printf "%s.%s.svc.cluster.local" $svcName $ns }}
+  issuerRef:
+    kind: {{ default "ClusterIssuer" $cmIssuer.kind }}
+    name: {{ $cmIssuer.name }}
+{{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ $fullname }}-mutating-webhook-configuration
+  labels:
+    {{- include "egress-proxy.labels" . | nindent 4 }}
+  {{- if $cmEnabled }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ printf "%s/%s" $ns $certName }}
+  {{- end }}
+webhooks:
+  - name: mpod.egress-proxy.scclabs.dev
+    admissionReviewVersions: ["v1"]
+    clientConfig:
+      service:
+        name: {{ $svcName }}
+        namespace: {{ $ns }}
+        path: /mutate--v1-pod
+        port: 443
+      {{- with .Values.webhook.caBundle }}
+      caBundle: {{ . | quote }}
+      {{- end }}
+    failurePolicy: {{ .Values.webhook.podFailurePolicy }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+    reinvocationPolicy: IfNeeded
+    sideEffects: None
+    # IMPORTANT: Only exclude hard-exempt system namespaces here. Never exclude
+    # tenant namespaces labeled inject=false, so individual opt-in Pods inside
+    # disabled namespaces still reach the mutating webhook.
+    {{- if .Values.injector.exemptNamespaces }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            {{- range .Values.injector.exemptNamespaces }}
+            - {{ . | quote }}
+            {{- end }}
+    {{- end }}
+    # Skip explicitly opted-out Pods and managed proxy Pods directly at kube-apiserver.
+    objectSelector:
+      matchExpressions:
+        - key: egress-proxy.scclabs.dev/inject
+          operator: NotIn
+          values:
+            - "false"
+    rules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: {{ $fullname }}-validating-webhook-configuration
+  labels:
+    {{- include "egress-proxy.labels" . | nindent 4 }}
+  {{- if $cmEnabled }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ printf "%s/%s" $ns $certName }}
+  {{- end }}
+webhooks:
+  - name: vegressproxy.egress-proxy.scclabs.dev
+    admissionReviewVersions: ["v1"]
+    clientConfig:
+      service:
+        name: {{ $svcName }}
+        namespace: {{ $ns }}
+        path: /validate-egress-proxy-scclabs-dev-v1alpha1-egressproxy
+        port: 443
+      {{- with .Values.webhook.caBundle }}
+      caBundle: {{ . | quote }}
+      {{- end }}
+    failurePolicy: {{ .Values.webhook.crdFailurePolicy }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+    sideEffects: None
+    rules:
+      - apiGroups: ["egress-proxy.scclabs.dev"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["egressproxies"]
+{{- end }}

@@ -1,0 +1,29 @@
+{{- if or (and .Values.publicProxy.enabled .Values.publicProxy.networkPolicy.enabled .Values.publicProxy.networkPolicy.ciliumNodeLocalDNS) (and .Values.injector.tenantProxyNetworkPolicy.enabled .Values.injector.tenantProxyNetworkPolicy.ciliumNodeLocalDNS) }}
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: {{ include "egress-proxy.fullname" . }}-nodelocal-dns
+  labels:
+    {{- include "egress-proxy.labels" . | nindent 4 }}
+spec:
+  endpointSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/managed-by
+        operator: In
+        values:
+          - egress-proxy
+          - Helm
+      - key: egress-proxy.scclabs.dev/inject
+        operator: In
+        values:
+          - "false"
+  egress:
+    - toEntities:
+        - host
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+{{- end }}

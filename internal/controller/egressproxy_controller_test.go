@@ -48,6 +48,7 @@ const (
 	testNodeLabelKey = "egress-pool"
 	testNodeLabelVal = "internet"
 	testDummyImage   = "img:1"
+	testProxyImage   = "registry.example.com/proxy:v1"
 )
 
 func TestEgressProxyControllerEnvtest(t *testing.T) {
@@ -115,7 +116,7 @@ func TestEgressProxyControllerEnvtest(t *testing.T) {
 			Default:    true,
 			AutoInject: new(false),
 			Workload: &v1alpha1.ProxyWorkloadSpec{
-				Image:     "registry.example.com/proxy:v1",
+				Image:     testProxyImage,
 				Command:   []string{"/proxy"},
 				Args:      []string{"-p", "7890"},
 				ProxyPort: 7890,
@@ -191,6 +192,8 @@ func TestEgressProxyControllerEnvtest(t *testing.T) {
 	}
 
 	verifyOwnershipConflictStatusWriteback(t, ctx, k8sClient, reconciler, ns.Name)
+	verifySecurityDriftSelfHealing(t, ctx, k8sClient, reconciler, ns.Name)
+	verifyResourceDefaultsAndCeilings(t, ctx, k8sClient, ns.Name)
 	verifyExternalModeSwitch(t, ctx, k8sClient, reconciler, gotEP)
 	verifyTerminatingStatus(t, ctx, k8sClient, reconciler, gotEP)
 }
@@ -472,5 +475,223 @@ func verifyTerminatingStatus(
 	}
 	if ep.Status.Ready {
 		t.Fatalf("expected Ready=false while terminating, got %+v", ep.Status)
+	}
+}
+
+func verifySecurityDriftSelfHealing(
+	t *testing.T, ctx context.Context, k8sClient client.Client, reconciler *EgressProxyReconciler, ns string,
+) {
+	t.Helper()
+	ep := &v1alpha1.EgressProxy{
+		ObjectMeta: metav1.ObjectMeta{Name: "tamper-test", Namespace: ns},
+		Spec: v1alpha1.EgressProxySpec{
+			Workload: &v1alpha1.ProxyWorkloadSpec{
+				Image:                 testProxyImage,
+				ProxyPort:             7890,
+				StartupTimeoutSeconds: new(int32(15)),
+				Volumes: []v1alpha1.ProxyVolume{
+					{Name: "tmp", MountPath: "/tmp", EmptyDir: &v1alpha1.ProxyEmptyDir{}},
+				},
+			},
+		},
+	}
+	if err := k8sClient.Create(ctx, ep); err != nil {
+		t.Fatal(err)
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: ep.Name}}
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("initial reconcile for tamper-test: %v", err)
+	}
+
+	depKey := types.NamespacedName{Namespace: ns, Name: v1alpha1.ManagedResourceName(ep.Name)}
+	dep := &appsv1.Deployment{}
+	if err := k8sClient.Get(ctx, depKey, dep); err != nil {
+		t.Fatal(err)
+	}
+	// Verify ceiling division for odd startupTimeoutSeconds=15s -> 8 failures (16s).
+	if dep.Spec.Template.Spec.Containers[0].StartupProbe.FailureThreshold != 8 {
+		t.Fatalf("expected startupProbe failureThreshold=8 for 15s, got %d",
+			dep.Spec.Template.Spec.Containers[0].StartupProbe.FailureThreshold)
+	}
+
+	// Tamper security invariants WITHOUT altering the spec-hash annotation.
+	dep.Spec.Template.Labels[v1alpha1.LabelInject] = v1alpha1.InjectTrue
+	dep.Spec.Template.Spec.HostNetwork = true
+	dep.Spec.Template.Spec.AutomountServiceAccountToken = new(true)
+	dep.Spec.Template.Spec.EnableServiceLinks = new(true)
+	dep.Spec.Template.Spec.NodeSelector = nil
+	dep.Spec.Template.Spec.InitContainers = []corev1.Container{{Name: "rogue", Image: "busybox"}}
+	dep.Spec.Template.Spec.SecurityContext.RunAsNonRoot = new(false)
+	dep.Spec.Template.Spec.Containers[0].SecurityContext.AllowPrivilegeEscalation = new(true)
+	dep.Spec.Template.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "LD_PRELOAD", Value: "/tmp/evil.so"}}
+	if err := k8sClient.Update(ctx, dep); err != nil {
+		t.Fatalf("tamper Deployment: %v", err)
+	}
+
+	// Tamper Service type and internalTrafficPolicy without altering spec-hash.
+	svc := &corev1.Service{}
+	if err := k8sClient.Get(ctx, depKey, svc); err != nil {
+		t.Fatal(err)
+	}
+	localPolicy := corev1.ServiceInternalTrafficPolicyLocal
+	svc.Spec.InternalTrafficPolicy = &localPolicy
+	if err := k8sClient.Update(ctx, svc); err != nil {
+		t.Fatalf("tamper Service: %v", err)
+	}
+
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("heal reconcile: %v", err)
+	}
+
+	if err := k8sClient.Get(ctx, depKey, dep); err != nil {
+		t.Fatal(err)
+	}
+	ps := dep.Spec.Template.Spec
+	if dep.Spec.Template.Labels[v1alpha1.LabelInject] != v1alpha1.InjectFalse ||
+		ps.HostNetwork ||
+		ps.AutomountServiceAccountToken == nil || *ps.AutomountServiceAccountToken ||
+		ps.EnableServiceLinks == nil || *ps.EnableServiceLinks ||
+		ps.NodeSelector[testNodeLabelKey] != testNodeLabelVal ||
+		len(ps.InitContainers) != 0 ||
+		ps.SecurityContext == nil || ps.SecurityContext.RunAsNonRoot == nil || !*ps.SecurityContext.RunAsNonRoot ||
+		ps.Containers[0].SecurityContext.AllowPrivilegeEscalation == nil ||
+		*ps.Containers[0].SecurityContext.AllowPrivilegeEscalation ||
+		len(ps.Containers[0].Env) != 0 {
+		t.Fatalf("Deployment security tampering was not fully healed: %+v", dep.Spec.Template)
+	}
+
+	if err := k8sClient.Get(ctx, depKey, svc); err != nil {
+		t.Fatal(err)
+	}
+	if svc.Spec.InternalTrafficPolicy == nil || *svc.Spec.InternalTrafficPolicy != corev1.ServiceInternalTrafficPolicyCluster {
+		t.Fatalf("Service internalTrafficPolicy drift was not healed: %+v", svc.Spec.InternalTrafficPolicy)
+	}
+
+	verifyEnvDriftHandling(t, ctx, k8sClient, reconciler, req, depKey)
+}
+
+func verifyEnvDriftHandling(
+	t *testing.T, ctx context.Context, k8sClient client.Client, reconciler *EgressProxyReconciler,
+	req ctrl.Request, depKey types.NamespacedName,
+) {
+	t.Helper()
+	dep := &appsv1.Deployment{}
+	if err := k8sClient.Get(ctx, depKey, dep); err != nil {
+		t.Fatal(err)
+	}
+	// Steady-state zero-write idempotency must hold when a cluster mutator injects benign env vars.
+	dep.Spec.Template.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"}}
+	if err := k8sClient.Update(ctx, dep); err != nil {
+		t.Fatal(err)
+	}
+	rvAfterMutator := dep.ResourceVersion
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("post-mutator steady reconcile: %v", err)
+	}
+	if err := k8sClient.Get(ctx, depKey, dep); err != nil {
+		t.Fatal(err)
+	}
+	if dep.ResourceVersion != rvAfterMutator {
+		t.Fatalf("benign cluster-injected env var caused unnecessary Deployment patch: RV %s -> %s",
+			rvAfterMutator, dep.ResourceVersion)
+	}
+
+	// Forbidden downward-API fieldRef env tampering must still be detected and healed.
+	dep.Spec.Template.Spec.Containers[0].Env = append(dep.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{
+		Name: "HOST_IP",
+		ValueFrom: &corev1.EnvVarSource{
+			FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.hostIP"},
+		},
+	})
+	if err := k8sClient.Update(ctx, dep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("fieldRef heal reconcile: %v", err)
+	}
+	if err := k8sClient.Get(ctx, depKey, dep); err != nil {
+		t.Fatal(err)
+	}
+	if len(dep.Spec.Template.Spec.Containers[0].Env) != 0 {
+		t.Fatalf("expected forbidden fieldRef env tampering healed, got %+v", dep.Spec.Template.Spec.Containers[0].Env)
+	}
+}
+
+func verifyResourceDefaultsAndCeilings(t *testing.T, ctx context.Context, k8sClient client.Client, ns string) {
+	t.Helper()
+
+	// 1. Tight cluster ceilings must clamp default limits & requests (keeping req <= lim).
+	tightCfg, err := engine.CompileConfig(engine.RawConfig{
+		TenantProxyMaxCPU:              "500m",
+		TenantProxyMaxMemory:           "64Mi",
+		TenantProxyMaxEphemeralStorage: "256Mi",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tightRes := buildResources(nil, tightCfg)
+	if tightRes.Limits.Cpu().Cmp(resource.MustParse("500m")) != 0 ||
+		tightRes.Limits.Memory().Cmp(resource.MustParse("64Mi")) != 0 ||
+		tightRes.Limits.StorageEphemeral().Cmp(resource.MustParse("256Mi")) != 0 ||
+		tightRes.Requests.Memory().Cmp(resource.MustParse("64Mi")) != 0 {
+		t.Fatalf("unexpected tight-ceiling default resources: %+v", tightRes)
+	}
+
+	// 2. Requests-only spec with ephemeral-storage=1Gi must NOT drop CPU/Mem limits or fail K8s validation.
+	defaultCfg, err := engine.CompileConfig(engine.RawConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqCPU := resource.MustParse("200m")
+	reqEph := resource.MustParse("1Gi")
+	reconciler := &EgressProxyReconciler{
+		Client:    k8sClient,
+		APIReader: k8sClient,
+		Scheme:    k8sClient.Scheme(),
+		Config:    defaultCfg,
+	}
+	ep := &v1alpha1.EgressProxy{
+		ObjectMeta: metav1.ObjectMeta{Name: "req-only", Namespace: ns},
+		Spec: v1alpha1.EgressProxySpec{
+			Workload: &v1alpha1.ProxyWorkloadSpec{
+				Image:     testProxyImage,
+				ProxyPort: 7890,
+				Replicas:  new(int32(0)),
+				Resources: &v1alpha1.ProxyResources{
+					Requests: &v1alpha1.ProxyResourceList{
+						CPU:              &reqCPU,
+						EphemeralStorage: &reqEph,
+					},
+				},
+			},
+		},
+	}
+	if err := k8sClient.Create(ctx, ep); err != nil {
+		t.Fatal(err)
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: ep.Name}}
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("reconcile requests-only EgressProxy failed: %v", err)
+	}
+
+	dep := &appsv1.Deployment{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: v1alpha1.ManagedResourceName(ep.Name)}, dep); err != nil {
+		t.Fatal(err)
+	}
+	res := dep.Spec.Template.Spec.Containers[0].Resources
+	if res.Limits.Cpu().Cmp(resource.MustParse("1")) != 0 ||
+		res.Limits.Memory().Cmp(resource.MustParse("1Gi")) != 0 ||
+		res.Limits.StorageEphemeral().Cmp(resource.MustParse("1Gi")) != 0 {
+		t.Fatalf("expected CPU/Mem defaults and ephemeral-storage>=request limit, got %+v", res)
+	}
+
+	// Verify replicas=0 reports ScaledToZero on ConditionReady.
+	gotEP := &v1alpha1.EgressProxy{}
+	if err := k8sClient.Get(ctx, req.NamespacedName, gotEP); err != nil {
+		t.Fatal(err)
+	}
+	readyCond := meta.FindStatusCondition(gotEP.Status.Conditions, v1alpha1.ConditionReady)
+	if readyCond == nil || readyCond.Reason != "ScaledToZero" {
+		t.Fatalf("expected Ready condition reason ScaledToZero for replicas=0, got %+v", readyCond)
 	}
 }

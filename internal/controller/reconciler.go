@@ -34,12 +34,18 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlbuilder "sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlcfg "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	ctrlevent "sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1alpha1 "github.com/scclabs/egress-proxy/api/v1alpha1"
 	"github.com/scclabs/egress-proxy/internal/engine"
@@ -205,7 +211,13 @@ func (r *EgressProxyReconciler) reconcileWorkload(ctx context.Context, ep *v1alp
 		meta.RemoveStatusCondition(&next.Conditions, v1alpha1.ConditionNetworkPolicyReady)
 	}
 
-	setReadyCondition(next, ep.Generation, next.Ready, "WorkloadReady", "Proxy workload is ready", "ProxyNotReady", "Waiting for proxy Deployment to become ready")
+	notReadyReason := "ProxyNotReady"
+	notReadyMsg := "Waiting for proxy Deployment to become ready"
+	if desiredReplicas == 0 {
+		notReadyReason = "ScaledToZero"
+		notReadyMsg = "Proxy Deployment is scaled to 0 replicas"
+	}
+	setReadyCondition(next, ep.Generation, next.Ready, "WorkloadReady", "Proxy workload is ready", notReadyReason, notReadyMsg)
 	if err := r.patchStatus(ctx, ep, next); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -308,23 +320,33 @@ func (r *EgressProxyReconciler) applyDefaultUniqueCondition(ctx context.Context,
 		return
 	}
 
-	var conflicts []string
-	if r.Store != nil {
-		conflicts = r.Store.Load().DefaultConflicts[ep.Namespace]
-	} else {
-		list := &v1alpha1.EgressProxyList{}
-		if err := r.List(ctx, list, client.InNamespace(ep.Namespace)); err == nil {
-			for i := range list.Items {
-				item := &list.Items[i]
-				if item.Spec.Default && item.DeletionTimestamp.IsZero() {
-					conflicts = append(conflicts, item.Name)
-				}
+	// Read directly from the controller's synchronized cache rather than PolicyStore so
+	// concurrent Informer event handler ordering can never produce stale DefaultUnique status.
+	var candidates []*v1alpha1.EgressProxy
+	list := &v1alpha1.EgressProxyList{}
+	if err := r.List(ctx, list, client.InNamespace(ep.Namespace)); err == nil {
+		for i := range list.Items {
+			item := &list.Items[i]
+			if item.Spec.Default && item.DeletionTimestamp.IsZero() {
+				candidates = append(candidates, item)
 			}
-			slices.Sort(conflicts)
 		}
+		slices.SortFunc(candidates, func(a, b *v1alpha1.EgressProxy) int {
+			if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+				if a.CreationTimestamp.Before(&b.CreationTimestamp) {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.Name, b.Name)
+		})
 	}
 
-	if len(conflicts) > 1 {
+	if len(candidates) > 1 {
+		conflicts := make([]string, len(candidates))
+		for i, c := range candidates {
+			conflicts[i] = c.Name
+		}
 		msg := fmt.Sprintf("multiple default EgressProxy resources in namespace %q: %s (earliest created takes precedence)",
 			ep.Namespace, strings.Join(conflicts, ", "))
 		meta.SetStatusCondition(&next.Conditions, metav1.Condition{
@@ -358,24 +380,29 @@ func (r *EgressProxyReconciler) ensureDeployment(ctx context.Context, ep *v1alph
 	key := client.ObjectKeyFromObject(wanted)
 	if err := r.getManagedOrFallback(ctx, key, existing); err != nil {
 		if apierrors.IsNotFound(err) {
-			if createErr := r.Create(ctx, wanted); createErr != nil {
-				if apierrors.IsAlreadyExists(createErr) {
-					return nil, r.reportOwnershipConflict(ctx, key, existing, ep, "deployment")
-				}
+			createErr := r.Create(ctx, wanted)
+			if createErr == nil {
+				log.Info("Created managed proxy Deployment", "deployment", wanted.Name)
+				r.recordEvent(ep, corev1.EventTypeNormal, "DeploymentCreated", fmt.Sprintf("Created managed proxy Deployment %s", wanted.Name))
+				return wanted, nil
+			}
+			if !apierrors.IsAlreadyExists(createErr) {
 				return nil, fmt.Errorf("create proxy Deployment %s: %w", wanted.Name, createErr)
 			}
-			log.Info("Created managed proxy Deployment", "deployment", wanted.Name)
-			r.recordEvent(ep, corev1.EventTypeNormal, "DeploymentCreated", fmt.Sprintf("Created managed proxy Deployment %s", wanted.Name))
-			return wanted, nil
+			// Self-heal if an owned Deployment lost its managed-by label and dropped out of cache.
+			if fetchErr := r.fetchOwnedOnAlreadyExists(ctx, key, existing, ep, "deployment"); fetchErr != nil {
+				return nil, fetchErr
+			}
+		} else {
+			return nil, fmt.Errorf("get proxy Deployment %s: %w", wanted.Name, err)
 		}
-		return nil, fmt.Errorf("get proxy Deployment %s: %w", wanted.Name, err)
 	}
 	if !metav1.IsControlledBy(existing, ep) {
 		return nil, fmt.Errorf("deployment %s/%s is not owned by EgressProxy %s", existing.Namespace, existing.Name, ep.Name)
 	}
 
-	// Zero-write idempotency check: compare canonical spec hash plus drift-sensitive runtime fields
-	// so API-server-defaulted PodTemplate fields never trigger an infinite patch loop.
+	// Zero-write idempotency check: compare canonical spec hash plus all security-critical
+	// and controller-managed fields without tripping on API-server-defaulted fields.
 	if existing.Annotations[v1alpha1.AnnotationSpecHash] == wanted.Annotations[v1alpha1.AnnotationSpecHash] &&
 		!deploymentDrifted(existing, wanted) {
 		return existing, nil
@@ -393,26 +420,190 @@ func (r *EgressProxyReconciler) ensureDeployment(ctx context.Context, ep *v1alph
 	return existing, nil
 }
 
-func deploymentDrifted(existing, wanted *appsv1.Deployment) bool {
-	if existing.Spec.Replicas == nil || wanted.Spec.Replicas == nil || *existing.Spec.Replicas != *wanted.Spec.Replicas {
-		return true
-	}
-	if len(existing.Spec.Template.Spec.Containers) != len(wanted.Spec.Template.Spec.Containers) {
-		return true
-	}
-	if len(wanted.Spec.Template.Spec.Containers) > 0 {
-		ec := existing.Spec.Template.Spec.Containers[0]
-		wc := wanted.Spec.Template.Spec.Containers[0]
-		if ec.Image != wc.Image || !slices.Equal(ec.Command, wc.Command) || !slices.Equal(ec.Args, wc.Args) {
-			return true
-		}
-	}
-	for k, v := range wanted.Labels {
-		if existing.Labels[k] != v {
+func labelsDrifted(existing, wanted map[string]string) bool {
+	for k, v := range wanted {
+		if existing[k] != v {
 			return true
 		}
 	}
 	return false
+}
+
+func deploymentDrifted(existing, wanted *appsv1.Deployment) bool {
+	if existing.Spec.Replicas == nil || wanted.Spec.Replicas == nil || *existing.Spec.Replicas != *wanted.Spec.Replicas {
+		return true
+	}
+	if labelsDrifted(existing.Labels, wanted.Labels) || labelsDrifted(existing.Spec.Template.Labels, wanted.Spec.Template.Labels) {
+		return true
+	}
+	if existing.Spec.Template.Annotations[v1alpha1.AnnotationRestartedAt] != wanted.Spec.Template.Annotations[v1alpha1.AnnotationRestartedAt] {
+		return true
+	}
+	return podSpecDrifted(&existing.Spec.Template.Spec, &wanted.Spec.Template.Spec)
+}
+
+func podSpecDrifted(existing, wanted *corev1.PodSpec) bool {
+	if existing.HostNetwork || existing.HostPID || existing.HostIPC {
+		return true
+	}
+	if existing.AutomountServiceAccountToken == nil || *existing.AutomountServiceAccountToken {
+		return true
+	}
+	if existing.EnableServiceLinks == nil || *existing.EnableServiceLinks {
+		return true
+	}
+	if len(existing.InitContainers) != 0 || len(existing.Containers) != len(wanted.Containers) {
+		return true
+	}
+	if !maps.Equal(existing.NodeSelector, wanted.NodeSelector) ||
+		!equality.Semantic.DeepEqual(existing.Tolerations, wanted.Tolerations) ||
+		!equality.Semantic.DeepEqual(existing.ImagePullSecrets, wanted.ImagePullSecrets) ||
+		!equality.Semantic.DeepEqual(existing.Affinity, wanted.Affinity) {
+		return true
+	}
+	if podSecurityContextDrifted(existing.SecurityContext, wanted.SecurityContext) ||
+		volumesDrifted(existing.Volumes, wanted.Volumes) {
+		return true
+	}
+	if len(wanted.Containers) > 0 && containerDrifted(&existing.Containers[0], &wanted.Containers[0]) {
+		return true
+	}
+	return false
+}
+
+func podSecurityContextDrifted(existing, wanted *corev1.PodSecurityContext) bool {
+	if existing == nil || wanted == nil {
+		return existing != wanted
+	}
+	if existing.RunAsNonRoot == nil || !*existing.RunAsNonRoot {
+		return true
+	}
+	if !int64PtrEqual(existing.RunAsUser, wanted.RunAsUser) ||
+		!int64PtrEqual(existing.RunAsGroup, wanted.RunAsGroup) ||
+		!int64PtrEqual(existing.FSGroup, wanted.FSGroup) {
+		return true
+	}
+	return !equality.Semantic.DeepEqual(existing.SeccompProfile, wanted.SeccompProfile)
+}
+
+func containerDrifted(existing, wanted *corev1.Container) bool {
+	if existing.Name != wanted.Name || existing.Image != wanted.Image ||
+		!slices.Equal(existing.Command, wanted.Command) || !slices.Equal(existing.Args, wanted.Args) {
+		return true
+	}
+	if !equality.Semantic.DeepEqual(existing.Ports, wanted.Ports) ||
+		envDrifted(existing.Env, wanted.Env) ||
+		!equality.Semantic.DeepEqual(existing.Resources, wanted.Resources) ||
+		!equality.Semantic.DeepEqual(existing.VolumeMounts, wanted.VolumeMounts) {
+		return true
+	}
+	return containerSecurityContextDrifted(existing.SecurityContext, wanted.SecurityContext)
+}
+
+// envDrifted ensures all declared proxy env vars match and blocks forbidden dynamic-loader
+// or downward-API env vars, while tolerating benign cluster-injected env vars such as
+// NVIDIA_VISIBLE_DEVICES=void from GPU operators.
+func envDrifted(existing, wanted []corev1.EnvVar) bool {
+	existingByName := make(map[string]corev1.EnvVar, len(existing))
+	for _, ev := range existing {
+		if engine.IsForbiddenEnvName(ev.Name) {
+			return true
+		}
+		if ev.ValueFrom != nil &&
+			(ev.ValueFrom.FieldRef != nil || ev.ValueFrom.ResourceFieldRef != nil || ev.ValueFrom.FileKeyRef != nil) {
+			return true
+		}
+		existingByName[ev.Name] = ev
+	}
+	for _, wv := range wanted {
+		ev, ok := existingByName[wv.Name]
+		if !ok || !equality.Semantic.DeepEqual(ev, wv) {
+			return true
+		}
+	}
+	return false
+}
+
+func containerSecurityContextDrifted(existing, wanted *corev1.SecurityContext) bool {
+	if existing == nil || wanted == nil {
+		return existing != wanted
+	}
+	if existing.Privileged != nil && *existing.Privileged {
+		return true
+	}
+	if existing.AllowPrivilegeEscalation == nil || *existing.AllowPrivilegeEscalation {
+		return true
+	}
+	if !boolPtrEqual(existing.ReadOnlyRootFilesystem, wanted.ReadOnlyRootFilesystem) {
+		return true
+	}
+	if existing.RunAsNonRoot != nil && !*existing.RunAsNonRoot {
+		return true
+	}
+	if existing.RunAsUser != nil && *existing.RunAsUser == 0 {
+		return true
+	}
+	if existing.Capabilities == nil || len(existing.Capabilities.Add) != 0 ||
+		!slices.Equal(existing.Capabilities.Drop, wanted.Capabilities.Drop) {
+		return true
+	}
+	return false
+}
+
+// volumesDrifted verifies volume names and allowed sources (Secret, ConfigMap, EmptyDir)
+// without failing on API-server defaulted fields such as Secret/ConfigMap defaultMode.
+func volumesDrifted(existing, wanted []corev1.Volume) bool {
+	if len(existing) != len(wanted) {
+		return true
+	}
+	for i := range wanted {
+		ev := existing[i]
+		wv := wanted[i]
+		if ev.Name != wv.Name {
+			return true
+		}
+		if ev.HostPath != nil || ev.PersistentVolumeClaim != nil {
+			return true
+		}
+		switch {
+		case wv.Secret != nil:
+			if ev.Secret == nil || ev.Secret.SecretName != wv.Secret.SecretName || ev.ConfigMap != nil || ev.EmptyDir != nil {
+				return true
+			}
+		case wv.ConfigMap != nil:
+			if ev.ConfigMap == nil || ev.ConfigMap.Name != wv.ConfigMap.Name || ev.Secret != nil || ev.EmptyDir != nil {
+				return true
+			}
+		case wv.EmptyDir != nil:
+			if ev.EmptyDir == nil || ev.Secret != nil || ev.ConfigMap != nil ||
+				ev.EmptyDir.Medium != wv.EmptyDir.Medium ||
+				!equality.Semantic.DeepEqual(ev.EmptyDir.SizeLimit, wv.EmptyDir.SizeLimit) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func int64PtrEqual(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func boolPtrEqual(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func equalTrafficPolicy(a, b *corev1.ServiceInternalTrafficPolicy) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func (r *EgressProxyReconciler) ensureService(ctx context.Context, ep *v1alpha1.EgressProxy) error {
@@ -426,22 +617,29 @@ func (r *EgressProxyReconciler) ensureService(ctx context.Context, ep *v1alpha1.
 	key := client.ObjectKeyFromObject(wanted)
 	if err := r.getManagedOrFallback(ctx, key, existing); err != nil {
 		if apierrors.IsNotFound(err) {
-			if createErr := r.Create(ctx, wanted); createErr != nil {
-				if apierrors.IsAlreadyExists(createErr) {
-					return r.reportOwnershipConflict(ctx, key, existing, ep, "service")
-				}
+			createErr := r.Create(ctx, wanted)
+			if createErr == nil {
+				log.Info("Created managed proxy Service", "service", wanted.Name)
+				return nil
+			}
+			if !apierrors.IsAlreadyExists(createErr) {
 				return fmt.Errorf("create proxy Service %s: %w", wanted.Name, createErr)
 			}
-			log.Info("Created managed proxy Service", "service", wanted.Name)
-			return nil
+			if fetchErr := r.fetchOwnedOnAlreadyExists(ctx, key, existing, ep, "service"); fetchErr != nil {
+				return fetchErr
+			}
+		} else {
+			return fmt.Errorf("get proxy Service %s: %w", wanted.Name, err)
 		}
-		return fmt.Errorf("get proxy Service %s: %w", wanted.Name, err)
 	}
 	if !metav1.IsControlledBy(existing, ep) {
 		return fmt.Errorf("service %s/%s is not owned by EgressProxy %s", existing.Namespace, existing.Name, ep.Name)
 	}
 
 	if existing.Annotations[v1alpha1.AnnotationSpecHash] == wanted.Annotations[v1alpha1.AnnotationSpecHash] &&
+		!labelsDrifted(existing.Labels, wanted.Labels) &&
+		existing.Spec.Type == wanted.Spec.Type &&
+		equalTrafficPolicy(existing.Spec.InternalTrafficPolicy, wanted.Spec.InternalTrafficPolicy) &&
 		equality.Semantic.DeepEqual(existing.Spec.Ports, wanted.Spec.Ports) &&
 		equality.Semantic.DeepEqual(existing.Spec.Selector, wanted.Spec.Selector) {
 		return nil
@@ -449,6 +647,7 @@ func (r *EgressProxyReconciler) ensureService(ctx context.Context, ep *v1alpha1.
 
 	before := existing.DeepCopy()
 	mergeManagedMeta(existing, wanted.Labels, wanted.Annotations)
+	existing.Spec.Type = wanted.Spec.Type
 	existing.Spec.Selector = wanted.Spec.Selector
 	existing.Spec.Ports = wanted.Spec.Ports
 	existing.Spec.InternalTrafficPolicy = wanted.Spec.InternalTrafficPolicy
@@ -474,22 +673,27 @@ func (r *EgressProxyReconciler) ensureNetworkPolicy(ctx context.Context, ep *v1a
 	existing := &networkingv1.NetworkPolicy{}
 	if err := r.getManagedOrFallback(ctx, key, existing); err != nil {
 		if apierrors.IsNotFound(err) {
-			if createErr := r.Create(ctx, wanted); createErr != nil {
-				if apierrors.IsAlreadyExists(createErr) {
-					return r.reportOwnershipConflict(ctx, key, existing, ep, "networkPolicy")
-				}
+			createErr := r.Create(ctx, wanted)
+			if createErr == nil {
+				log.Info("Created managed proxy NetworkPolicy", "networkPolicy", wanted.Name)
+				return nil
+			}
+			if !apierrors.IsAlreadyExists(createErr) {
 				return fmt.Errorf("create proxy NetworkPolicy %s: %w", wanted.Name, createErr)
 			}
-			log.Info("Created managed proxy NetworkPolicy", "networkPolicy", wanted.Name)
-			return nil
+			if fetchErr := r.fetchOwnedOnAlreadyExists(ctx, key, existing, ep, "networkPolicy"); fetchErr != nil {
+				return fetchErr
+			}
+		} else {
+			return fmt.Errorf("get proxy NetworkPolicy %s: %w", wanted.Name, err)
 		}
-		return fmt.Errorf("get proxy NetworkPolicy %s: %w", wanted.Name, err)
 	}
 	if !metav1.IsControlledBy(existing, ep) {
 		return fmt.Errorf("networkPolicy %s/%s is not owned by EgressProxy %s", existing.Namespace, existing.Name, ep.Name)
 	}
 
 	if existing.Annotations[v1alpha1.AnnotationSpecHash] == wanted.Annotations[v1alpha1.AnnotationSpecHash] &&
+		!labelsDrifted(existing.Labels, wanted.Labels) &&
 		equality.Semantic.DeepEqual(existing.Spec, wanted.Spec) {
 		return nil
 	}
@@ -519,22 +723,27 @@ func (r *EgressProxyReconciler) ensurePDB(ctx context.Context, ep *v1alpha1.Egre
 	existing := &policyv1.PodDisruptionBudget{}
 	if err := r.getManagedOrFallback(ctx, key, existing); err != nil {
 		if apierrors.IsNotFound(err) {
-			if createErr := r.Create(ctx, wanted); createErr != nil {
-				if apierrors.IsAlreadyExists(createErr) {
-					return r.reportOwnershipConflict(ctx, key, existing, ep, "podDisruptionBudget")
-				}
+			createErr := r.Create(ctx, wanted)
+			if createErr == nil {
+				log.Info("Created managed proxy PodDisruptionBudget", "pdb", wanted.Name)
+				return nil
+			}
+			if !apierrors.IsAlreadyExists(createErr) {
 				return fmt.Errorf("create proxy PodDisruptionBudget %s: %w", wanted.Name, createErr)
 			}
-			log.Info("Created managed proxy PodDisruptionBudget", "pdb", wanted.Name)
-			return nil
+			if fetchErr := r.fetchOwnedOnAlreadyExists(ctx, key, existing, ep, "podDisruptionBudget"); fetchErr != nil {
+				return fetchErr
+			}
+		} else {
+			return fmt.Errorf("get proxy PodDisruptionBudget %s: %w", wanted.Name, err)
 		}
-		return fmt.Errorf("get proxy PodDisruptionBudget %s: %w", wanted.Name, err)
 	}
 	if !metav1.IsControlledBy(existing, ep) {
 		return fmt.Errorf("podDisruptionBudget %s/%s is not owned by EgressProxy %s", existing.Namespace, existing.Name, ep.Name)
 	}
 
 	if existing.Annotations[v1alpha1.AnnotationSpecHash] == wanted.Annotations[v1alpha1.AnnotationSpecHash] &&
+		!labelsDrifted(existing.Labels, wanted.Labels) &&
 		equality.Semantic.DeepEqual(existing.Spec, wanted.Spec) {
 		return nil
 	}
@@ -586,17 +795,24 @@ func (r *EgressProxyReconciler) getManagedOrFallback(ctx context.Context, key cl
 	return r.Get(ctx, key, obj)
 }
 
-func (r *EgressProxyReconciler) reportOwnershipConflict(
+// fetchOwnedOnAlreadyExists inspects the live object via uncached APIReader when Create
+// returns AlreadyExists. If the object is owned by ep (e.g. its managed-by label was stripped
+// so it fell out of the label-filtered cache), it populates obj so the caller can heal it in-place;
+// otherwise it reports an ownership conflict without modifying the unmanaged resource.
+func (r *EgressProxyReconciler) fetchOwnedOnAlreadyExists(
 	ctx context.Context, key client.ObjectKey, obj client.Object, ep *v1alpha1.EgressProxy, kind string,
 ) error {
 	reader := r.APIReader
 	if reader == nil {
 		reader = r.Client
 	}
-	if err := reader.Get(ctx, key, obj); err == nil && !metav1.IsControlledBy(obj, ep) {
+	if err := reader.Get(ctx, key, obj); err != nil {
+		return fmt.Errorf("%s %s/%s already exists; failed to inspect existing object: %w", kind, key.Namespace, key.Name, err)
+	}
+	if !metav1.IsControlledBy(obj, ep) {
 		return fmt.Errorf("%s %s/%s already exists and is not owned by EgressProxy %s", kind, key.Namespace, key.Name, ep.Name)
 	}
-	return fmt.Errorf("%s %s/%s already exists; will retry reconciliation", kind, key.Namespace, key.Name)
+	return nil
 }
 
 func mergeManagedMeta(dst client.Object, labels, annotations map[string]string) {
@@ -644,6 +860,11 @@ func (r *EgressProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.EgressProxy{}).
+		Watches(
+			&v1alpha1.EgressProxy{},
+			handler.EnqueueRequestsFromMapFunc(r.enqueueSiblingDefaults),
+			ctrlbuilder.WithPredicates(defaultFlagChangedPredicate()),
+		).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
 		Owns(&networkingv1.NetworkPolicy{}).
@@ -651,6 +872,51 @@ func (r *EgressProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WithOptions(ctrlcfg.Options{MaxConcurrentReconciles: concurrency}).
 		Named("egressproxy").
 		Complete(r)
+}
+
+func (r *EgressProxyReconciler) enqueueSiblingDefaults(ctx context.Context, obj client.Object) []reconcile.Request {
+	list := &v1alpha1.EgressProxyList{}
+	if err := r.List(ctx, list, client.InNamespace(obj.GetNamespace())); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		item := &list.Items[i]
+		if item.Name == obj.GetName() || !item.Spec.Default || !item.DeletionTimestamp.IsZero() {
+			continue
+		}
+		reqs = append(reqs, reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: item.Namespace, Name: item.Name},
+		})
+	}
+	return reqs
+}
+
+func defaultFlagChangedPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e ctrlevent.CreateEvent) bool {
+			ep, ok := e.Object.(*v1alpha1.EgressProxy)
+			return ok && ep.Spec.Default
+		},
+		DeleteFunc: func(e ctrlevent.DeleteEvent) bool {
+			ep, ok := e.Object.(*v1alpha1.EgressProxy)
+			return ok && ep.Spec.Default
+		},
+		UpdateFunc: func(e ctrlevent.UpdateEvent) bool {
+			oldEP, okOld := e.ObjectOld.(*v1alpha1.EgressProxy)
+			newEP, okNew := e.ObjectNew.(*v1alpha1.EgressProxy)
+			if !okOld || !okNew {
+				return false
+			}
+			if oldEP.Spec.Default != newEP.Spec.Default {
+				return true
+			}
+			return newEP.Spec.Default && oldEP.DeletionTimestamp.IsZero() != newEP.DeletionTimestamp.IsZero()
+		},
+		GenericFunc: func(_ ctrlevent.GenericEvent) bool {
+			return false
+		},
+	}
 }
 
 func setReadyCondition(

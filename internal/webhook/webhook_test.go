@@ -46,6 +46,7 @@ const (
 	testProxyName        = "overseas"
 	testProxyImage       = "registry.example.com/proxy:v1"
 	testManualProxyURL   = "http://my-manual:8888"
+	testCorpAuthSecret   = "corp-auth"
 )
 
 func testScheme(t *testing.T) *runtime.Scheme {
@@ -132,6 +133,72 @@ func TestEgressProxyValidator(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: "badreg", Namespace: testNS},
 				Spec: v1alpha1.EgressProxySpec{
 					Workload: &v1alpha1.ProxyWorkloadSpec{Image: "docker.io/evil/proxy:latest", ProxyPort: 7890},
+				},
+			},
+		},
+		{
+			name: "whitespace image rejected",
+			ep: &v1alpha1.EgressProxy{
+				ObjectMeta: metav1.ObjectMeta{Name: "blankimg", Namespace: testNS},
+				Spec: v1alpha1.EgressProxySpec{
+					Workload: &v1alpha1.ProxyWorkloadSpec{Image: "   ", ProxyPort: 7890},
+				},
+			},
+		},
+		{
+			name: "invalid volume secretName rejected",
+			ep: &v1alpha1.EgressProxy{
+				ObjectMeta: metav1.ObjectMeta{Name: "badvol", Namespace: testNS},
+				Spec: v1alpha1.EgressProxySpec{
+					Workload: &v1alpha1.ProxyWorkloadSpec{
+						Image:     testProxyImage,
+						ProxyPort: 7890,
+						Volumes: []v1alpha1.ProxyVolume{
+							{Name: "cfg", MountPath: "/etc/proxy", SecretName: "BAD_SECRET!"},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "invalid env secretKeyRef key rejected",
+			ep: &v1alpha1.EgressProxy{
+				ObjectMeta: metav1.ObjectMeta{Name: "badenvref", Namespace: testNS},
+				Spec: v1alpha1.EgressProxySpec{
+					Workload: &v1alpha1.ProxyWorkloadSpec{
+						Image:     testProxyImage,
+						ProxyPort: 7890,
+						Env: []v1alpha1.ProxyEnvVar{
+							{
+								Name: "TOKEN",
+								ValueFrom: &v1alpha1.ProxyEnvVarSource{
+									SecretKeyRef: &v1alpha1.ProxyKeyRef{Name: "my-secret", Key: "bad key"},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "invalid external authSecretRef name rejected",
+			ep: &v1alpha1.EgressProxy{
+				ObjectMeta: metav1.ObjectMeta{Name: "badauthsec", Namespace: testNS},
+				Spec: v1alpha1.EgressProxySpec{
+					External: &v1alpha1.ExternalProxySpec{
+						AuthSecretRef: &v1alpha1.ProxyAuthSecretRef{Name: "INVALID_SECRET"},
+					},
+				},
+			},
+		},
+		{
+			name: "invalid external authSecretRef key rejected",
+			ep: &v1alpha1.EgressProxy{
+				ObjectMeta: metav1.ObjectMeta{Name: "badauthkey", Namespace: testNS},
+				Spec: v1alpha1.EgressProxySpec{
+					External: &v1alpha1.ExternalProxySpec{
+						AuthSecretRef: &v1alpha1.ProxyAuthSecretRef{Name: testCorpAuthSecret, HTTPProxyKey: "bad key"},
+					},
 				},
 			},
 		},
@@ -228,6 +295,41 @@ func TestEgressProxyValidator(t *testing.T) {
 			}
 		})
 	}
+
+	// Verify releasing default=true on Update immediately frees in-flight reservation for a replacement default.
+	switchNS := "tenant-switch"
+	firstDef := &v1alpha1.EgressProxy{
+		ObjectMeta: metav1.ObjectMeta{Name: "first", Namespace: switchNS},
+		Spec: v1alpha1.EgressProxySpec{
+			Default:  true,
+			Workload: &v1alpha1.ProxyWorkloadSpec{Image: testProxyImage, ProxyPort: 7890},
+		},
+	}
+	if _, err := v.ValidateCreate(ctx, firstDef); err != nil {
+		t.Fatalf("create first default in %s: %v", switchNS, err)
+	}
+	secondDef := &v1alpha1.EgressProxy{
+		ObjectMeta: metav1.ObjectMeta{Name: "second", Namespace: switchNS},
+		Spec: v1alpha1.EgressProxySpec{
+			Default:  true,
+			Workload: &v1alpha1.ProxyWorkloadSpec{Image: testProxyImage, ProxyPort: 7890},
+		},
+	}
+	if _, err := v.ValidateCreate(ctx, secondDef); err == nil {
+		t.Fatal("expected in-flight reservation to reject concurrent second default")
+	}
+	demoted := firstDef.DeepCopy()
+	demoted.Spec.Default = false
+	if _, err := v.ValidateUpdate(ctx, firstDef, demoted); err != nil {
+		t.Fatalf("demote first default: %v", err)
+	}
+	if _, err := v.ValidateCreate(ctx, secondDef); err != nil {
+		t.Fatalf("expected second default to succeed immediately after demoting first, got %v", err)
+	}
+	v.ReleaseDefaultReservation(switchNS, secondDef.Name)
+	if _, err := v.ValidateCreate(ctx, firstDef); err != nil {
+		t.Fatalf("expected first default to succeed immediately after releasing reservation, got %v", err)
+	}
 }
 
 func makeAdmissionRequest(t *testing.T, pod *corev1.Pod, ns string) (admission.Request, []byte) {
@@ -315,7 +417,7 @@ func TestPodMutatorDirectEgressAndSecurity(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "corp", Namespace: testNS},
 		Spec: v1alpha1.EgressProxySpec{
 			External: &v1alpha1.ExternalProxySpec{
-				AuthSecretRef: &v1alpha1.ProxyAuthSecretRef{Name: "corp-auth"},
+				AuthSecretRef: &v1alpha1.ProxyAuthSecretRef{Name: testCorpAuthSecret},
 			},
 		},
 		Status: v1alpha1.EgressProxyStatus{Ready: true},
@@ -338,6 +440,12 @@ func TestPodMutatorDirectEgressAndSecurity(t *testing.T) {
 	plainPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "plain"},
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: testContainerApp, Image: "busybox"}}},
+	}
+	// Nil config must never panic.
+	nilMutator := &PodMutator{}
+	reqNil, _ := makeAdmissionRequest(t, plainPod, testNS)
+	if respNil := nilMutator.Handle(ctx, reqNil); !respNil.Allowed || len(respNil.Patches) != 0 {
+		t.Fatalf("expected nil-config mutator to fail open cleanly, got %+v", respNil)
 	}
 	req, _ := makeAdmissionRequest(t, plainPod, testNS)
 	resp := directMutator.Handle(ctx, req)
@@ -428,7 +536,7 @@ func verifySecretKeyRefAndWarnings(t *testing.T, ctx context.Context, directMuta
 	patchedExt := applyResponsePatches(t, raw, resp)
 	extEnvs := envMap(patchedExt.Spec.Containers[0].Env)
 	if extEnvs["HTTP_PROXY"].ValueFrom == nil || extEnvs["HTTP_PROXY"].ValueFrom.SecretKeyRef == nil ||
-		extEnvs["HTTP_PROXY"].ValueFrom.SecretKeyRef.Name != "corp-auth" ||
+		extEnvs["HTTP_PROXY"].ValueFrom.SecretKeyRef.Name != testCorpAuthSecret ||
 		extEnvs["HTTP_PROXY"].ValueFrom.SecretKeyRef.Key != "HTTP_PROXY" {
 		t.Fatalf("expected SecretKeyRef for HTTP_PROXY, got %+v", extEnvs["HTTP_PROXY"])
 	}

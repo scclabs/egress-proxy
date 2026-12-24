@@ -1,6 +1,13 @@
 {{- if .Values.publicProxy.enabled }}
 {{- $name := include "egress-proxy.publicProxyName" . }}
 {{- $ns := include "egress-proxy.namespace" . }}
+{{- $port := int .Values.publicProxy.service.port }}
+{{- if or (lt $port 1024) (gt $port 65535) }}
+  {{- fail (printf "publicProxy.service.port must be an unprivileged port in [1024, 65535], got %d" $port) }}
+{{- end }}
+{{- if or (lt (int .Values.publicProxy.runAsUser) 1) (lt (int .Values.publicProxy.runAsGroup) 1) }}
+  {{- fail "publicProxy.runAsUser and publicProxy.runAsGroup must be non-root (>= 1)" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -29,6 +36,10 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
+      {{- with .Values.publicProxy.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.publicProxy.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

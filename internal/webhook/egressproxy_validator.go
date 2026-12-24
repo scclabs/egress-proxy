@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -77,17 +78,37 @@ func (v *EgressProxyValidator) ValidateCreate(ctx context.Context, ep *v1alpha1.
 	return v.validate(ctx, ep)
 }
 
+// ReleaseDefaultReservation clears any in-flight unique-default reservation held by (namespace, name).
+// Called when an EgressProxy loses default=true or is deleted so replacement defaults are never falsely blocked.
+func (v *EgressProxyValidator) ReleaseDefaultReservation(namespace, name string) {
+	v.defaultMu.Lock()
+	defer v.defaultMu.Unlock()
+	if v.inFlight == nil {
+		return
+	}
+	if entry, ok := v.inFlight[namespace]; ok && entry.name == name {
+		delete(v.inFlight, namespace)
+	}
+}
+
 // ValidateUpdate checks invariants on updated EgressProxy resources.
-func (v *EgressProxyValidator) ValidateUpdate(ctx context.Context, _, newEP *v1alpha1.EgressProxy) (admission.Warnings, error) {
+func (v *EgressProxyValidator) ValidateUpdate(ctx context.Context, oldEP, newEP *v1alpha1.EgressProxy) (admission.Warnings, error) {
 	start := time.Now()
 	defer func() {
 		metrics.WebhookDurationSeconds.WithLabelValues("validate-egressproxy").Observe(time.Since(start).Seconds())
 	}()
-	return v.validate(ctx, newEP)
+	warnings, err := v.validate(ctx, newEP)
+	if err == nil && oldEP != nil && oldEP.Spec.Default && !newEP.Spec.Default && !isDryRunAdmission(ctx) {
+		v.ReleaseDefaultReservation(newEP.Namespace, newEP.Name)
+	}
+	return warnings, err
 }
 
-// ValidateDelete allows all EgressProxy deletions.
-func (v *EgressProxyValidator) ValidateDelete(_ context.Context, _ *v1alpha1.EgressProxy) (admission.Warnings, error) {
+// ValidateDelete allows all EgressProxy deletions and releases any in-flight default reservation.
+func (v *EgressProxyValidator) ValidateDelete(ctx context.Context, ep *v1alpha1.EgressProxy) (admission.Warnings, error) {
+	if ep != nil && !isDryRunAdmission(ctx) {
+		v.ReleaseDefaultReservation(ep.Namespace, ep.Name)
+	}
 	return nil, nil
 }
 
@@ -190,15 +211,28 @@ func isDryRunAdmission(ctx context.Context) bool {
 func (v *EgressProxyValidator) validateWorkload(base *field.Path, w *v1alpha1.ProxyWorkloadSpec) field.ErrorList {
 	var errs field.ErrorList
 
-	if v.Config != nil && len(v.Config.AllowedImageRegistries) > 0 {
-		if err := engine.ValidateImageAllowed(w.Image, v.Config.AllowedImageRegistries); err != nil {
-			errs = append(errs, field.Invalid(base.Child("image"), w.Image, err.Error()))
-		}
+	var allowedRegs []string
+	if v.Config != nil {
+		allowedRegs = v.Config.AllowedImageRegistries
+	}
+	if err := engine.ValidateImageAllowed(w.Image, allowedRegs); err != nil {
+		errs = append(errs, field.Invalid(base.Child("image"), w.Image, err.Error()))
 	}
 
 	for i, vol := range w.Volumes {
+		volPath := base.Child("volumes").Index(i)
+		if vol.SecretName != "" {
+			if msg := validateObjectRefName(vol.SecretName); msg != "" {
+				errs = append(errs, field.Invalid(volPath.Child("secretName"), vol.SecretName, msg))
+			}
+		}
+		if vol.ConfigMapName != "" {
+			if msg := validateObjectRefName(vol.ConfigMapName); msg != "" {
+				errs = append(errs, field.Invalid(volPath.Child("configMapName"), vol.ConfigMapName, msg))
+			}
+		}
 		if vol.EmptyDir != nil && vol.EmptyDir.SizeLimit != nil {
-			slPath := base.Child("volumes").Index(i).Child("emptyDir", "sizeLimit")
+			slPath := volPath.Child("emptyDir", "sizeLimit")
 			if vol.EmptyDir.SizeLimit.Sign() <= 0 {
 				errs = append(errs, field.Invalid(slPath, vol.EmptyDir.SizeLimit.String(), "emptyDir sizeLimit must be positive"))
 			} else if vol.EmptyDir.SizeLimit.Cmp(maxEmptyDirSizeLimit) > 0 {
@@ -208,10 +242,54 @@ func (v *EgressProxyValidator) validateWorkload(base *field.Path, w *v1alpha1.Pr
 		}
 	}
 
+	for i, env := range w.Env {
+		if env.ValueFrom == nil {
+			continue
+		}
+		vfPath := base.Child("env").Index(i).Child("valueFrom")
+		if env.ValueFrom.SecretKeyRef != nil {
+			errs = append(errs, validateProxyKeyRef(vfPath.Child("secretKeyRef"), env.ValueFrom.SecretKeyRef)...)
+		}
+		if env.ValueFrom.ConfigMapKeyRef != nil {
+			errs = append(errs, validateProxyKeyRef(vfPath.Child("configMapKeyRef"), env.ValueFrom.ConfigMapKeyRef)...)
+		}
+	}
+
 	if w.Resources != nil {
 		errs = append(errs, v.validateResources(base.Child("resources"), w.Resources)...)
 	}
 
+	return errs
+}
+
+func validateObjectRefName(name string) string {
+	if strings.TrimSpace(name) == "" {
+		return "object reference name must not be empty or whitespace"
+	}
+	if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
+		return strings.Join(errs, "; ")
+	}
+	return ""
+}
+
+func validateDataKey(key string) string {
+	if strings.TrimSpace(key) == "" {
+		return "key must not be empty or whitespace"
+	}
+	if errs := validation.IsConfigMapKey(key); len(errs) > 0 {
+		return strings.Join(errs, "; ")
+	}
+	return ""
+}
+
+func validateProxyKeyRef(base *field.Path, ref *v1alpha1.ProxyKeyRef) field.ErrorList {
+	var errs field.ErrorList
+	if msg := validateObjectRefName(ref.Name); msg != "" {
+		errs = append(errs, field.Invalid(base.Child("name"), ref.Name, msg))
+	}
+	if msg := validateDataKey(ref.Key); msg != "" {
+		errs = append(errs, field.Invalid(base.Child("key"), ref.Key, msg))
+	}
 	return errs
 }
 
@@ -276,6 +354,22 @@ func validateExternal(base *field.Path, ext *v1alpha1.ExternalProxySpec) field.E
 	}
 	if hasSecret && httpsURL != "" {
 		errs = append(errs, field.Invalid(base.Child("httpsProxy"), engine.SanitizeProxyURL(httpsURL), "httpsProxy cannot be combined with authSecretRef"))
+	}
+	if hasSecret {
+		refPath := base.Child("authSecretRef")
+		if msg := validateObjectRefName(ext.AuthSecretRef.Name); msg != "" {
+			errs = append(errs, field.Invalid(refPath.Child("name"), ext.AuthSecretRef.Name, msg))
+		}
+		if ext.AuthSecretRef.HTTPProxyKey != "" {
+			if msg := validateDataKey(ext.AuthSecretRef.HTTPProxyKey); msg != "" {
+				errs = append(errs, field.Invalid(refPath.Child("httpProxyKey"), ext.AuthSecretRef.HTTPProxyKey, msg))
+			}
+		}
+		if ext.AuthSecretRef.HTTPSProxyKey != "" {
+			if msg := validateDataKey(ext.AuthSecretRef.HTTPSProxyKey); msg != "" {
+				errs = append(errs, field.Invalid(refPath.Child("httpsProxyKey"), ext.AuthSecretRef.HTTPSProxyKey, msg))
+			}
+		}
 	}
 	if httpURL != "" {
 		if err := engine.ValidateProxyURL(httpURL, false); err != nil {

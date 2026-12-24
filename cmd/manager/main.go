@@ -148,6 +148,20 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 	setupLog := ctrl.Log.WithName("setup")
 
+	if maxConcurrentReconciles <= 0 {
+		setupLog.Error(errors.New("must be positive"),
+			"Invalid --max-concurrent-reconciles", "value", maxConcurrentReconciles)
+		os.Exit(1)
+	}
+	if kubeAPIQPS <= 0 {
+		setupLog.Error(errors.New("must be positive"), "Invalid --kube-api-qps", "value", kubeAPIQPS)
+		os.Exit(1)
+	}
+	if kubeAPIBurst <= 0 {
+		setupLog.Error(errors.New("must be positive"), "Invalid --kube-api-burst", "value", kubeAPIBurst)
+		os.Exit(1)
+	}
+
 	nodeSel, err := engine.ParseKVMap(tenantNodeSelector)
 	if err != nil {
 		setupLog.Error(err, "Invalid --tenant-proxy-node-selector")
@@ -265,6 +279,7 @@ func main() {
 			Reader: mgr.GetAPIReader(),
 			Config: compiledCfg,
 		}
+		store.SetOnProxyDeleted(validator.ReleaseDefaultReservation)
 		if err := validator.SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "Unable to register validating webhook", "webhook", "EgressProxy")
 			os.Exit(1)

@@ -223,6 +223,7 @@ func TestE2E_HelmChartRenderedSecurityContract(t *testing.T) {
 	cmd := exec.Command(helmPath, "template", "egress-proxy", chartDir, //nolint:gosec // local helm template verification
 		"--namespace", operatorNamespace,
 		"--set", "publicProxy.enabled=true",
+		"--set", "publicProxy.imagePullSecrets[0].name=reg-pull",
 		"--set", "publicProxy.hpa.enabled=true",
 		"--set", "publicProxy.networkPolicy.ciliumNodeLocalDNS=true",
 		"--set", "injector.defaultEnabled=true",
@@ -247,6 +248,8 @@ func TestE2E_HelmChartRenderedSecurityContract(t *testing.T) {
 		"resourceNames: [\"egress-proxy.scclabs.dev\"]",
 		`--skip-init-containers=`,
 		`key: egress-proxy.scclabs.dev/exempt`,
+		`name: reg-pull`,
+		`::/96`,
 	}
 	for _, needle := range mustContain {
 		if !strings.Contains(rendered, needle) {
@@ -265,6 +268,36 @@ func TestE2E_HelmChartRenderedSecurityContract(t *testing.T) {
 	for _, forbidden := range mustNotContain {
 		if strings.Contains(rendered, forbidden) {
 			t.Errorf("rendered Helm chart must NOT contain forbidden legacy/excessive entry: %q", forbidden)
+		}
+	}
+
+	// Invalid publicProxy settings must fail fast during Helm rendering.
+	const enablePublicProxy = "publicProxy.enabled=true"
+	badHelmCases := []struct {
+		name string
+		sets []string
+	}{
+		{
+			name: "missing CIDR prefix in blockedInternalCIDRs",
+			sets: []string{enablePublicProxy, "publicProxy.blockedInternalCIDRs[0]=10.0.0.1"},
+		},
+		{
+			name: "privileged publicProxy port 80",
+			sets: []string{enablePublicProxy, "publicProxy.service.port=80"},
+		},
+		{
+			name: "root publicProxy runAsUser 0",
+			sets: []string{enablePublicProxy, "publicProxy.runAsUser=0"},
+		},
+	}
+	for _, tc := range badHelmCases {
+		args := []string{"template", "egress-proxy", chartDir, "--namespace", operatorNamespace}
+		for _, s := range tc.sets {
+			args = append(args, "--set", s)
+		}
+		badCmd := exec.Command(helmPath, args...) //nolint:gosec // local helm template negative check
+		if out, err := badCmd.CombinedOutput(); err == nil {
+			t.Errorf("expected helm template to fail for %s, succeeded:\n%s", tc.name, string(out))
 		}
 	}
 }

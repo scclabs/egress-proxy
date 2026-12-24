@@ -16,6 +16,7 @@ publicProxy:
     repository: ubuntu/squid
     tag: "7.2-26.04_stable"
     pullPolicy: IfNotPresent
+  imagePullSecrets: []
   service:
     port: 3128
     # Must stay Cluster so workloads on air-gapped GPU nodes reach CPU-hosted proxy pods.

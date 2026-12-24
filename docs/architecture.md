@@ -79,10 +79,10 @@
 ### 4.1 平台公共代理（可选：无公网集群开启，直连集群关闭）
 
 - **技术选型**：默认 **Squid**（合规中立正向代理；也可在 Chart 外对接已有企业正向代理并配置 `injector.defaultProxyURL`）。
-- **部署与高可用**：部署在安装命名空间（默认 `egress-proxy-system`），`replicas >= 2` + 跨节点反亲和 + `PodDisruptionBudget` + 可选 `HorizontalPodAutoscaler`；容器启用 `enableServiceLinks: false`、`readOnlyRootFilesystem: true`、`preStop` 优雅摘流、`buffered_logs on` 与超时收敛；通过 `publicProxy.nodeSelector` / `tolerations` 固定在可上网 CPU 节点；`ClusterIP` Service（`<fullname>-public:3128`）**必须保持 `internalTrafficPolicy: Cluster`**。
+- **部署与高可用**：部署在安装命名空间（默认 `egress-proxy-system`），`replicas >= 2` + 跨节点反亲和 + `PodDisruptionBudget` + 可选 `HorizontalPodAutoscaler`；支持 `publicProxy.imagePullSecrets` 拉取私有仓镜像；容器启用 `enableServiceLinks: false`、`readOnlyRootFilesystem: true`、`preStop` 优雅摘流、`buffered_logs on` 与超时收敛；通过 `publicProxy.nodeSelector` / `tolerations` 固定在可上网 CPU 节点；`ClusterIP` Service（`<fullname>-public:3128`）**必须保持 `internalTrafficPolicy: Cluster`**。
 - **无状态与无侵入**：强制 `cache deny all` 与 `cache_mem 0 MB`（防跨租户缓存泄露），**不做 TLS MITM**（纯 `CONNECT` 透传）。
 - **防 SSRF 双重锁**：
-  1. **L7 Squid ACL**：拒绝全部 RFC1918、CGNAT（含 `100.100.100.200`）、Loopback、Link-Local（含云 IMDS）、组播（`224.0.0.0/4`, `ff00::/8`）、保留段、IPv4-mapped/NAT64/6to4/ULA 以及 `.localhost`/`.local`/`.svc`/`.internal`/`.arpa`/`.metadata.goog`/`.instance-data` 等域名；明文 HTTP 端口受 `publicProxy.allowedHttpPorts`（默认 `[80]`）约束，`CONNECT` 仅放行 `publicProxy.allowedConnectPorts`（默认 `[443]`）；额外内部网段或非私网 API Server 通过 `publicProxy.blockedInternalCIDRs` 阻断。
+  1. **L7 Squid ACL**：拒绝全部 RFC1918、CGNAT（含 `100.100.100.200`）、Loopback、Link-Local（含云 IMDS）、组播（`224.0.0.0/4`, `ff00::/8`）、保留段、IPv4-compatible（`::/96`）/IPv4-mapped/NAT64/6to4/ULA 以及 `.localhost`/`.local`/`.svc`/`.internal`/`.arpa`/`.metadata.goog`/`.instance-data`/`metadata` 等域名；明文 HTTP 端口受 `publicProxy.allowedHttpPorts`（默认 `[80]`）约束，`CONNECT` 仅放行 `publicProxy.allowedConnectPorts`（默认 `[443]`）；额外内部网段或非私网 API Server 通过 `publicProxy.blockedInternalCIDRs` 阻断。
   2. **L3/L4 `NetworkPolicy`**：Ingress 仅放行指定命名空间访问 `:3128`；Egress 仅放行 CoreDNS + 公网段（`0.0.0.0/0` 与可选 `::/0` 排除全部私网/IMDS/组播/保留段及 `blockedInternalCIDRs`），在内核/CNI 层根治 **DNS Rebinding**。
 - **审计与连接护栏**：缓冲结构化 JSON 访问日志（源 IP、`method`、`target`、状态码、字节数、耗时）+ 单源 IP 并发连接上限 `publicProxy.maxClientConnections`（默认 `1024`；启用较低阈值前需确认 CNI 保留客户端 Pod 源 IP、未发生 Node SNAT）。
 
@@ -160,7 +160,7 @@ spec:
 
 | 托管资源 | 自动施加的安全与运维保障 |
 | --- | --- |
-| `Deployment` (`eproxy-<name>`) | 自动加 `egress-proxy.scclabs.dev/inject: "false"`（防环路）；自动注入集群配置的 `tenantProxyNodeSelector` 与 `tenantProxyTolerations`；强制 `runAsNonRoot: true`、`readOnlyRootFilesystem: true`（可按需关闭）、`allowPrivilegeEscalation: false`、`capabilities.drop: [ALL]`、`seccompProfile: RuntimeDefault`、`automountServiceAccountToken: false`、`enableServiceLinks: false`、`hostNetwork: false`、默认 `ephemeral-storage` 上限与有界 `emptyDir.sizeLimit`；自动配置 TCP `startupProbe` / `readinessProbe` / `livenessProbe`；`replicas > 1` 时自动加跨节点反亲和；基于 `spec-hash` 注解保证稳态零写放大 |
+| `Deployment` (`eproxy-<name>`) | 自动加 `egress-proxy.scclabs.dev/inject: "false"`（防环路）；自动注入集群配置的 `tenantProxyNodeSelector` 与 `tenantProxyTolerations`；强制 `runAsNonRoot: true`、`readOnlyRootFilesystem: true`（可按需关闭）、`allowPrivilegeEscalation: false`、`capabilities.drop: [ALL]`、`seccompProfile: RuntimeDefault`、`automountServiceAccountToken: false`、`enableServiceLinks: false`、`hostNetwork: false`、默认 CPU/内存/`ephemeral-storage` 上限（受集群 `tenantProxyLimits` 约束且始终保证 `requests <= limits`）与有界 `emptyDir.sizeLimit`；自动配置 TCP `startupProbe` / `readinessProbe` / `livenessProbe`；`replicas > 1` 时自动加跨节点反亲和；基于 `spec-hash` 与全量安全字段漂移检测实现稳态零写放大与被篡改自动自愈 |
 | `Service` (`eproxy-<name>`) | `ClusterIP` + `internalTrafficPolicy: Cluster`，稳定端点 `http://eproxy-<name>.<ns>.svc.cluster.local:<proxyPort>`；滚动更新镜像/配置时业务负载零重启 |
 | `PodDisruptionBudget` (`eproxy-<name>`) | `replicas > 1` 且 `tenantProxyPDB.enabled=true` 时自动维护 `minAvailable: 1` |
 | `NetworkPolicy` (`eproxy-<name>-netpol`) | Ingress 仅允许同 NS Pod 访问声明的 `proxyPort`/`extraPorts`；Egress 仅放行 CoreDNS + 公网段（屏蔽全部私网/CGNAT/IMDS/组播/保留段、`KUBERNETES_SERVICE_HOST`、`tenantProxyNetworkPolicy.blockedCIDRs` 与 `apiServerEndpointCIDRs`） |

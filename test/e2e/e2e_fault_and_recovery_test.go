@@ -77,6 +77,18 @@ func TestE2E_FailFastStartupValidation(t *testing.T) {
 			name: "invalid max CPU quantity",
 			args: []string{disableWebhookArg, "--tenant-proxy-max-cpu=-1"},
 		},
+		{
+			name: "non-positive max-concurrent-reconciles",
+			args: []string{disableWebhookArg, "--max-concurrent-reconciles=0"},
+		},
+		{
+			name: "non-positive kube-api-qps",
+			args: []string{disableWebhookArg, "--kube-api-qps=0"},
+		},
+		{
+			name: "invalid tenant-proxy-node-selector label key",
+			args: []string{disableWebhookArg, "--tenant-proxy-node-selector=bad key=val"},
+		},
 	}
 
 	for _, tc := range badInvocations {
@@ -129,6 +141,10 @@ func TestE2E_FaultsConcurrencyRecoveryAndCleanup(t *testing.T) {
 
 	t.Run("OwnershipConflictAndSelfHealing", func(t *testing.T) {
 		runOwnershipConflictSelfHealE2E(t, c)
+	})
+
+	t.Run("StrippedManagedByLabelSelfHealing", func(t *testing.T) {
+		runStrippedManagedByLabelSelfHealE2E(t, c)
 	})
 
 	t.Run("CrashOutageBlackholeTimeoutAndRestartRecovery", func(t *testing.T) {
@@ -396,13 +412,18 @@ func runDuplicateDefaultAndConflictE2E(t *testing.T, c *e2eCluster, mp *managerP
 		t.Fatalf("create bypassed second default CR: %v", err)
 	}
 
-	waitUntil(t, "duplicate default conflict detected in status and metrics", func(ctx context.Context) (bool, error) {
-		got := &v1alpha1.EgressProxy{}
-		if err := c.client.Get(ctx, client.ObjectKeyFromObject(second), got); err != nil {
+	waitUntil(t, "duplicate default conflict detected on both CRs and metrics", func(ctx context.Context) (bool, error) {
+		gotFirst := &v1alpha1.EgressProxy{}
+		gotSecond := &v1alpha1.EgressProxy{}
+		if err := c.client.Get(ctx, client.ObjectKeyFromObject(first), gotFirst); err != nil {
+			return false, nil
+		}
+		if err := c.client.Get(ctx, client.ObjectKeyFromObject(second), gotSecond); err != nil {
 			return false, nil
 		}
 		m := mp.ScrapeMetrics()
-		return meta.IsStatusConditionFalse(got.Status.Conditions, v1alpha1.ConditionDefaultUnique) &&
+		return meta.IsStatusConditionFalse(gotFirst.Status.Conditions, v1alpha1.ConditionDefaultUnique) &&
+			meta.IsStatusConditionFalse(gotSecond.Status.Conditions, v1alpha1.ConditionDefaultUnique) &&
 			containsMetricLine(m, "egress_proxy_default_conflicts", "1"), nil
 	})
 
@@ -413,13 +434,19 @@ func runDuplicateDefaultAndConflictE2E(t *testing.T, c *e2eCluster, mp *managerP
 		t.Fatalf("expected deterministic winner def-first, got %+v", pDet.Spec.Containers[0].Env)
 	}
 
-	// Clean up conflicting duplicate and re-install ValidatingWebhook.
+	// Clean up conflicting duplicate -> first must recover to DefaultUnique=True and metric returns to 0.
 	if err := c.client.Delete(ctx, second); err != nil {
 		t.Fatal(err)
 	}
-	waitUntil(t, "egress_proxy_default_conflicts returns to 0", func(_ context.Context) (bool, error) {
-		return containsMetricLine(mp.ScrapeMetrics(), "egress_proxy_default_conflicts", "0"), nil
-	})
+	waitUntil(t, "first CR DefaultUnique recovers to True and conflict metric returns to 0",
+		func(ctx context.Context) (bool, error) {
+			gotFirst := &v1alpha1.EgressProxy{}
+			if err := c.client.Get(ctx, client.ObjectKeyFromObject(first), gotFirst); err != nil {
+				return false, nil
+			}
+			return meta.IsStatusConditionTrue(gotFirst.Status.Conditions, v1alpha1.ConditionDefaultUnique) &&
+				containsMetricLine(mp.ScrapeMetrics(), "egress_proxy_default_conflicts", "0"), nil
+		})
 
 	mutURL, valURL := c.webhookURLs()
 	c.installWebhooks(mutURL, valURL, 3)
@@ -488,6 +515,48 @@ func runOwnershipConflictSelfHealE2E(t *testing.T, c *e2eCluster) {
 		}
 		return metav1.IsControlledBy(got, ep), nil
 	})
+}
+
+func runStrippedManagedByLabelSelfHealE2E(t *testing.T, c *e2eCluster) {
+	ctx := context.Background()
+	ns := "e2e-label-heal"
+	c.ensureNamespace(ns, nil)
+
+	ep := &v1alpha1.EgressProxy{
+		ObjectMeta: metav1.ObjectMeta{Name: "label-heal", Namespace: ns},
+		Spec: v1alpha1.EgressProxySpec{
+			Workload: &v1alpha1.ProxyWorkloadSpec{Image: testProxyImage, ProxyPort: 7890},
+		},
+	}
+	if err := c.client.Create(ctx, ep); err != nil {
+		t.Fatalf("create EgressProxy: %v", err)
+	}
+
+	npKey := types.NamespacedName{Namespace: ns, Name: v1alpha1.ManagedNetPolName(ep.Name)}
+	waitUntil(t, "managed NetworkPolicy created", func(ctx context.Context) (bool, error) {
+		return c.client.Get(ctx, npKey, &networkingv1.NetworkPolicy{}) == nil, nil
+	})
+
+	// Strip app.kubernetes.io/managed-by (evicting it from the label-filtered informer cache)
+	// and clear its anti-SSRF egress rules; the controller must heal both instead of looping.
+	np := &networkingv1.NetworkPolicy{}
+	if err := c.client.Get(ctx, npKey, np); err != nil {
+		t.Fatal(err)
+	}
+	delete(np.Labels, v1alpha1.LabelManagedBy)
+	np.Spec.Egress = nil
+	if err := c.client.Update(ctx, np); err != nil {
+		t.Fatalf("tamper NetworkPolicy label and egress rules: %v", err)
+	}
+
+	waitUntil(t, "managed NetworkPolicy label and anti-SSRF egress self-healed",
+		func(ctx context.Context) (bool, error) {
+			got := &networkingv1.NetworkPolicy{}
+			if err := c.client.Get(ctx, npKey, got); err != nil {
+				return false, nil
+			}
+			return got.Labels[v1alpha1.LabelManagedBy] == v1alpha1.ValueManagedBy && len(got.Spec.Egress) >= 2, nil
+		})
 }
 
 func runCrashTimeoutRestartRecoveryE2E(t *testing.T, c *e2eCluster, mp *managerProcess) {

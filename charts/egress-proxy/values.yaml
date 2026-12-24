@@ -14,7 +14,7 @@ publicProxy:
   replicas: 2
   image:
     repository: ubuntu/squid
-    tag: "5.9-24.04_beta"
+    tag: "7.2-26.04_stable"
     pullPolicy: IfNotPresent
   service:
     port: 3128

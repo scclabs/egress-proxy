@@ -14,6 +14,7 @@ data:
     http_port {{ .Values.publicProxy.service.port }}
     pid_filename /tmp/squid.pid
     coredump_dir /tmp
+    pinger_enable off
 
     # Disable all caching to prevent cross-tenant data leakage or cache poisoning.
     cache deny all
@@ -40,11 +41,12 @@ data:
     {{- end }}
     acl CONNECT method CONNECT
 
-    # L7 anti-SSRF lock: block RFC1918, CGNAT, loopback, link-local, IMDS, and custom internal CIDRs.
+    # L7 anti-SSRF lock: block RFC1918, CGNAT (includes Alibaba IMDS 100.100.100.200),
+    # loopback, link-local (includes AWS/cloud IMDS 169.254.169.254), IPv6 ULA (includes fd00:ec2::254),
+    # and custom internal CIDRs. Avoid redundant subnets so Squid stays warning-free.
     acl blocked_dst dst 0.0.0.0/8
     acl blocked_dst dst 10.0.0.0/8
     acl blocked_dst dst 100.64.0.0/10
-    acl blocked_dst dst 100.100.100.200/32
     acl blocked_dst dst 127.0.0.0/8
     acl blocked_dst dst 169.254.0.0/16
     acl blocked_dst dst 172.16.0.0/12
@@ -56,12 +58,13 @@ data:
     acl blocked_dst dst 64:ff9b:1::/48
     acl blocked_dst dst 2002::/16
     acl blocked_dst dst fc00::/7
-    acl blocked_dst dst fd00:ec2::254/128
     acl blocked_dst dst fe80::/10
     {{- range .Values.publicProxy.blockedInternalCIDRs }}
     acl blocked_dst dst {{ . }}
     {{- end }}
-    acl blocked_domain dstdomain localhost .localhost .local .svc .cluster.local
+    # Note: in Squid dstdomain, leading-dot entries match both the apex and all subdomains
+    # (.localhost covers localhost + *.localhost; .local covers *.local + *.cluster.local).
+    acl blocked_domain dstdomain .localhost .local .svc
 
     # Per-client concurrent connection guardrail.
     acl client_maxconn maxconn {{ .Values.publicProxy.maxClientConnections }}

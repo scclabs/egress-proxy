@@ -19,6 +19,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/component: public-proxy
+        app.kubernetes.io/managed-by: {{ .Release.Service }}
         egress-proxy.scclabs.dev/inject: "false"
         {{- include "egress-proxy.selectorLabels" . | nindent 8 }}
       annotations:

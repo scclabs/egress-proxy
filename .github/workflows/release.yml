@@ -1,0 +1,216 @@
+name: Release
+
+# Publishes the multi-arch egress-proxy container image, OCI Helm chart,
+# and GitHub Release on a SemVer tag (vMAJOR.MINOR.PATCH):
+#   - ghcr.io/scclabs/egress-proxy:<version>
+#   - oci://ghcr.io/scclabs/charts/egress-proxy:<version>
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: scclabs/egress-proxy
+  CHART_REPOSITORY: oci://ghcr.io/scclabs/charts
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Verify Release Gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate SemVer tag and Chart.yaml alignment
+        id: version
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$REF_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "Tag $REF_NAME is not a valid SemVer vX.Y.Z tag" >&2
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          chart_ver="$(awk '$1 == "version:" { gsub(/"/, "", $2); print $2; exit }' charts/egress-proxy/Chart.yaml)"
+          app_ver="$(awk '$1 == "appVersion:" { gsub(/"/, "", $2); print $2; exit }' charts/egress-proxy/Chart.yaml)"
+          if [[ "$version" != "$chart_ver" || "$version" != "$app_ver" ]]; then
+            echo "Tag version ($version) must match Chart.yaml version ($chart_ver) and appVersion ($app_ver)" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Install toolchain
+        run: |
+          go install sigs.k8s.io/controller-tools/cmd/controller-gen@v0.19.0
+          go install sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.2
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.13.1
+
+      - name: Verify generated manifests, tests, E2E, lint, and Helm chart
+        run: |
+          make verify-generated
+          make test
+          make test-e2e
+          make lint
+          make helm-lint
+          make helm-template
+
+  image:
+    name: Publish Container Image
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+
+      - name: Build and push multi-arch image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=egress-proxy
+          cache-to: type=gha,mode=max,scope=egress-proxy
+
+  chart:
+    name: Publish OCI Helm Chart
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Package chart
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          mkdir -p dist
+          helm package charts/egress-proxy \
+            --version "$VERSION" \
+            --app-version "$VERSION" \
+            --destination dist
+
+      - name: Log in to GHCR OCI registry
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | \
+            helm registry login "${{ env.REGISTRY }}" \
+              --username "${{ github.actor }}" --password-stdin
+
+      - name: Push OCI Helm chart
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          helm push "dist/egress-proxy-${VERSION}.tgz" "${CHART_REPOSITORY}"
+
+  release:
+    name: Create GitHub Release
+    needs: [verify, image, chart]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Extract release notes and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          IMAGE_DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          notes_file="$(mktemp)"
+          awk -v ver="$VERSION" '
+            $0 ~ "^## \\[" ver "\\]" { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > "$notes_file"
+
+          {
+            echo ""
+            echo "## Published Artifacts"
+            echo ""
+            echo "- Container image: \`ghcr.io/scclabs/egress-proxy:${VERSION}\` (\`linux/amd64\`, \`linux/arm64\`, digest \`${IMAGE_DIGEST}\`)"
+            echo "- Helm chart: \`oci://ghcr.io/scclabs/charts/egress-proxy\` (\`--version ${VERSION}\`)"
+          } >> "$notes_file"
+
+          prerelease_flag=""
+          if [[ "$TAG" == *-* ]]; then
+            prerelease_flag="--prerelease"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TAG" --notes-file "$notes_file"
+          else
+            gh release create "$TAG" --title "$TAG" --notes-file "$notes_file" ${prerelease_flag}
+          fi

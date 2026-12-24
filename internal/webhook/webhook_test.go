@@ -19,11 +19,14 @@ package webhook
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
+	jsonpatchv5 "github.com/evanphx/json-patch/v5"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -31,11 +34,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	v1alpha1 "github.com/scclabs/egress-proxy/api/v1alpha1"
-	"github.com/scclabs/egress-proxy/internal/config"
+	"github.com/scclabs/egress-proxy/internal/engine"
 )
 
 const (
 	testNS               = "tenant-a"
+	testNSOff            = "tenant-off"
+	testContainerApp     = "app"
+	testImageUbuntu      = "ubuntu"
 	testPlatformProxyURL = "http://egress-proxy-public.egress-proxy-system.svc.cluster.local:3128"
 	testProxyName        = "overseas"
 	testProxyImage       = "registry.example.com/proxy:v1"
@@ -67,13 +73,26 @@ func TestEgressProxyValidator(t *testing.T) {
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(existingDefault).Build()
-	v := &EgressProxyValidator{Client: cl}
+	cfg, err := engine.CompileConfig(engine.RawConfig{
+		AllowedImageRegistries: []string{"registry.example.com"},
+		TenantProxyMaxCPU:      "2",
+		TenantProxyMaxMemory:   "2Gi",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := &EgressProxyValidator{Reader: cl, Config: cfg}
 	ctx := context.Background()
 
 	// Valid update to the existing default proxy succeeds.
 	if _, err := v.ValidateUpdate(ctx, existingDefault, existingDefault.DeepCopy()); err != nil {
 		t.Fatalf("expected valid update to pass, got %v", err)
 	}
+
+	overEmptyDir := resource.MustParse("1Gi")
+	hugeCPU := resource.MustParse("8")
+	reqCPU := resource.MustParse("1")
+	limCPU := resource.MustParse("500m")
 
 	cases := []struct {
 		name string
@@ -82,7 +101,7 @@ func TestEgressProxyValidator(t *testing.T) {
 		{
 			name: "reserved name platform",
 			ep: &v1alpha1.EgressProxy{
-				ObjectMeta: metav1.ObjectMeta{Name: config.ProxyTargetPlatform, Namespace: testNS},
+				ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.ProxyTargetPlatform, Namespace: testNS},
 				Spec: v1alpha1.EgressProxySpec{
 					Workload: &v1alpha1.ProxyWorkloadSpec{Image: testProxyImage, ProxyPort: 7890},
 				},
@@ -91,7 +110,7 @@ func TestEgressProxyValidator(t *testing.T) {
 		{
 			name: "name too long for managed netpol",
 			ep: &v1alpha1.EgressProxy{
-				ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("a", config.MaxEgressProxyNameLength+1), Namespace: testNS},
+				ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("a", v1alpha1.MaxEgressProxyNameLength+1), Namespace: testNS},
 				Spec: v1alpha1.EgressProxySpec{
 					Workload: &v1alpha1.ProxyWorkloadSpec{Image: testProxyImage, ProxyPort: 7890},
 				},
@@ -108,46 +127,56 @@ func TestEgressProxyValidator(t *testing.T) {
 			},
 		},
 		{
-			name: "autoInject without default",
+			name: "disallowed image registry rejected",
 			ep: &v1alpha1.EgressProxy{
-				ObjectMeta: metav1.ObjectMeta{Name: "nondef", Namespace: testNS},
+				ObjectMeta: metav1.ObjectMeta{Name: "badreg", Namespace: testNS},
 				Spec: v1alpha1.EgressProxySpec{
-					AutoInject: new(true),
-					Workload:   &v1alpha1.ProxyWorkloadSpec{Image: testProxyImage, ProxyPort: 7890},
+					Workload: &v1alpha1.ProxyWorkloadSpec{Image: "docker.io/evil/proxy:latest", ProxyPort: 7890},
 				},
 			},
 		},
 		{
-			name: "privileged proxyPort rejected",
+			name: "emptyDir exceeding 512Mi rejected",
 			ep: &v1alpha1.EgressProxy{
-				ObjectMeta: metav1.ObjectMeta{Name: "privport", Namespace: testNS},
-				Spec: v1alpha1.EgressProxySpec{
-					Workload: &v1alpha1.ProxyWorkloadSpec{Image: testProxyImage, ProxyPort: 80},
-				},
-			},
-		},
-		{
-			name: "runAsUser 0 rejected",
-			ep: &v1alpha1.EgressProxy{
-				ObjectMeta: metav1.ObjectMeta{Name: "rootuid", Namespace: testNS},
+				ObjectMeta: metav1.ObjectMeta{Name: "bigtmp", Namespace: testNS},
 				Spec: v1alpha1.EgressProxySpec{
 					Workload: &v1alpha1.ProxyWorkloadSpec{
 						Image:     testProxyImage,
 						ProxyPort: 7890,
-						RunAsUser: new(int64(0)),
+						Volumes: []v1alpha1.ProxyVolume{
+							{Name: "tmp", MountPath: "/tmp", EmptyDir: &v1alpha1.ProxyEmptyDir{SizeLimit: &overEmptyDir}},
+						},
 					},
 				},
 			},
 		},
 		{
-			name: "forbidden LD_PRELOAD env rejected",
+			name: "CPU exceeding cluster ceiling rejected",
 			ep: &v1alpha1.EgressProxy{
-				ObjectMeta: metav1.ObjectMeta{Name: "badenv", Namespace: testNS},
+				ObjectMeta: metav1.ObjectMeta{Name: "bigcpu", Namespace: testNS},
 				Spec: v1alpha1.EgressProxySpec{
 					Workload: &v1alpha1.ProxyWorkloadSpec{
 						Image:     testProxyImage,
 						ProxyPort: 7890,
-						Env:       []corev1.EnvVar{{Name: "LD_PRELOAD", Value: "/tmp/evil.so"}},
+						Resources: &v1alpha1.ProxyResources{
+							Limits: &v1alpha1.ProxyResourceList{CPU: &hugeCPU},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "CPU request exceeding limit rejected",
+			ep: &v1alpha1.EgressProxy{
+				ObjectMeta: metav1.ObjectMeta{Name: "reqgtlim", Namespace: testNS},
+				Spec: v1alpha1.EgressProxySpec{
+					Workload: &v1alpha1.ProxyWorkloadSpec{
+						Image:     testProxyImage,
+						ProxyPort: 7890,
+						Resources: &v1alpha1.ProxyResources{
+							Requests: &v1alpha1.ProxyResourceList{CPU: &reqCPU},
+							Limits:   &v1alpha1.ProxyResourceList{CPU: &limCPU},
+						},
 					},
 				},
 			},
@@ -162,11 +191,31 @@ func TestEgressProxyValidator(t *testing.T) {
 			},
 		},
 		{
-			name: "external IMDS IP rejected",
+			name: "external decimal IMDS IP bypass rejected",
 			ep: &v1alpha1.EgressProxy{
-				ObjectMeta: metav1.ObjectMeta{Name: "imds", Namespace: testNS},
+				ObjectMeta: metav1.ObjectMeta{Name: "decimds", Namespace: testNS},
 				Spec: v1alpha1.EgressProxySpec{
-					External: &v1alpha1.ExternalProxySpec{HTTPProxy: "http://169.254.169.254:80"},
+					External: &v1alpha1.ExternalProxySpec{HTTPProxy: "http://2852039166:80"},
+				},
+			},
+		},
+		{
+			name: "external GCP IMDS domain rejected",
+			ep: &v1alpha1.EgressProxy{
+				ObjectMeta: metav1.ObjectMeta{Name: "gcpimds", Namespace: testNS},
+				Spec: v1alpha1.EgressProxySpec{
+					External: &v1alpha1.ExternalProxySpec{HTTPProxy: "http://metadata.google.internal:80"},
+				},
+			},
+		},
+		{
+			name: "external plaintext credentials rejected",
+			ep: &v1alpha1.EgressProxy{
+				ObjectMeta: metav1.ObjectMeta{Name: "plaincred", Namespace: testNS},
+				Spec: v1alpha1.EgressProxySpec{
+					External: &v1alpha1.ExternalProxySpec{
+						HTTPProxy: fmt.Sprintf("http://%s:%s@corp.example.com:3128", "alice", "dummy"),
+					},
 				},
 			},
 		},
@@ -181,7 +230,7 @@ func TestEgressProxyValidator(t *testing.T) {
 	}
 }
 
-func makeAdmissionRequest(t *testing.T, pod *corev1.Pod, ns string) admission.Request {
+func makeAdmissionRequest(t *testing.T, pod *corev1.Pod, ns string) (admission.Request, []byte) {
 	t.Helper()
 	raw, err := json.Marshal(pod)
 	if err != nil {
@@ -192,21 +241,64 @@ func makeAdmissionRequest(t *testing.T, pod *corev1.Pod, ns string) admission.Re
 			Namespace: ns,
 			Object:    runtime.RawExtension{Raw: raw},
 		},
-	}
+	}, raw
 }
 
-func TestPodMutatorRTXAndHBScenarios(t *testing.T) {
-	s := testScheme(t)
-	nsDisabled := &corev1.Namespace{
+func applyResponsePatches(t *testing.T, raw []byte, resp admission.Response) *corev1.Pod {
+	t.Helper()
+	patchBytes, err := json.Marshal(resp.Patches)
+	if err != nil {
+		t.Fatalf("marshal patches: %v", err)
+	}
+	patch, err := jsonpatchv5.DecodePatch(patchBytes)
+	if err != nil {
+		t.Fatalf("decode RFC6902 patch: %v", err)
+	}
+	patchedBytes, err := patch.Apply(raw)
+	if err != nil {
+		t.Fatalf("apply RFC6902 patch %s: %v", string(patchBytes), err)
+	}
+	out := &corev1.Pod{}
+	if err := json.Unmarshal(patchedBytes, out); err != nil {
+		t.Fatalf("unmarshal patched pod: %v", err)
+	}
+	return out
+}
+
+func envMap(envs []corev1.EnvVar) map[string]corev1.EnvVar {
+	m := make(map[string]corev1.EnvVar, len(envs))
+	for _, e := range envs {
+		m[e.Name] = e
+	}
+	return m
+}
+
+func TestPodMutatorDirectEgressAndSecurity(t *testing.T) {
+	directCfg, err := engine.CompileConfig(engine.RawConfig{
+		DefaultInjectEnabled: false,
+		MandatoryNoProxy:     []string{"localhost", ".svc.cluster.local"},
+		ExemptNamespaces:     engine.DefaultExemptNamespaces("egress-proxy-system"),
+		SkipInitContainers:   []string{"custom-init"},
+		SkipContainers:       []string{"istio-proxy"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	directStore := engine.NewPolicyStore(directCfg)
+	directStore.UpsertNamespace(&corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   testNS,
-			Labels: map[string]string{config.LabelInject: config.InjectFalse},
+			Labels: map[string]string{v1alpha1.LabelInject: v1alpha1.InjectFalse},
 		},
-	}
-	nsDefault := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: "tenant-b"},
-	}
-	tenantEP := &v1alpha1.EgressProxy{
+	})
+	directStore.UpsertNamespace(&corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "labeled-exempt",
+			Labels: map[string]string{v1alpha1.LabelExempt: "true"},
+		},
+	})
+	directStore.UpsertEgressProxy(&v1alpha1.EgressProxy{
 		ObjectMeta: metav1.ObjectMeta{Name: testProxyName, Namespace: testNS},
 		Spec: v1alpha1.EgressProxySpec{
 			Default:      true,
@@ -217,124 +309,169 @@ func TestPodMutatorRTXAndHBScenarios(t *testing.T) {
 				ProxyPort: 7890,
 			},
 		},
-	}
-	extSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "corp-auth", Namespace: testNS},
-		Data: map[string][]byte{
-			envHTTPProxyUpper: []byte("http://user:pass@corp.example.com:3128"),
-		},
-	}
-	extEP := &v1alpha1.EgressProxy{
+		Status: v1alpha1.EgressProxyStatus{Ready: true},
+	})
+	directStore.UpsertEgressProxy(&v1alpha1.EgressProxy{
 		ObjectMeta: metav1.ObjectMeta{Name: "corp", Namespace: testNS},
 		Spec: v1alpha1.EgressProxySpec{
 			External: &v1alpha1.ExternalProxySpec{
-				AuthSecretRef: &corev1.LocalObjectReference{Name: "corp-auth"},
+				AuthSecretRef: &v1alpha1.ProxyAuthSecretRef{Name: "corp-auth"},
 			},
 		},
-	}
+		Status: v1alpha1.EgressProxyStatus{Ready: true},
+	})
+	directStore.UpsertEgressProxy(&v1alpha1.EgressProxy{
+		ObjectMeta: metav1.ObjectMeta{Name: "scaled-zero", Namespace: testNS},
+		Spec: v1alpha1.EgressProxySpec{
+			Workload: &v1alpha1.ProxyWorkloadSpec{
+				Image:     testProxyImage,
+				ProxyPort: 7890,
+				Replicas:  new(int32(0)),
+			},
+		},
+	})
 
-	cl := fake.NewClientBuilder().WithScheme(s).
-		WithObjects(nsDisabled, nsDefault, tenantEP, extSecret, extEP).
-		Build()
-
+	directMutator := &PodMutator{Config: directCfg, Store: directStore}
 	ctx := context.Background()
 
-	// 1. RTX cluster (no public proxy, defaultEnabled=false):
-	//    NS is disabled, plain pod is untouched, pod with proxy=overseas gets tenant proxy.
-	rtxMutator := &PodMutator{
-		Client:    cl,
-		APIReader: cl,
-		Decoder:   admission.NewDecoder(s),
-		Config: config.RuntimeConfig{
-			DefaultInjectEnabled: false,
-			DefaultProxyURL:      "",
-			MandatoryNoProxy:     []string{"localhost", ".svc.cluster.local"},
-			ExemptNamespaces:     config.DefaultExemptNamespaces(),
-			SkipInitContainers:   []string{"devbox-init"},
-		},
-	}
-
+	// 1. Plain pod in disabled NS stays untouched.
 	plainPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "plain"},
-		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "app", Image: "busybox"}},
-		},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: testContainerApp, Image: "busybox"}}},
 	}
-	resp := rtxMutator.Handle(ctx, makeAdmissionRequest(t, plainPod, testNS))
+	req, _ := makeAdmissionRequest(t, plainPod, testNS)
+	resp := directMutator.Handle(ctx, req)
 	if !resp.Allowed || len(resp.Patches) != 0 {
-		t.Fatalf("expected plain pod in disabled NS to remain unpatched, got allowed=%t patches=%d", resp.Allowed, len(resp.Patches))
+		t.Fatalf("expected plain pod in disabled NS unpatched, got patches=%d", len(resp.Patches))
 	}
 
+	// 2. Opt-in pod in disabled NS receives tenant proxy; skipped init & sidecar containers remain untouched;
+	//    pre-existing NO_PROXY="" is forcefully merged with mandatory cluster NO_PROXY (SEC-05).
 	optInPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   "opt-in",
-			Labels: map[string]string{config.LabelProxy: testProxyName},
+			Labels: map[string]string{v1alpha1.LabelProxy: testProxyName},
 		},
 		Spec: corev1.PodSpec{
 			InitContainers: []corev1.Container{
-				{Name: "devbox-init", Image: "ghcr.io/scclabs/devbox-init"},
+				{Name: "custom-init", Image: "busybox"},
 				{Name: "fetch", Image: "curlimages/curl"},
 			},
-			Containers: []corev1.Container{{Name: "devbox", Image: "ubuntu"}},
+			Containers: []corev1.Container{
+				{
+					Name:  testContainerApp,
+					Image: testImageUbuntu,
+					Env: []corev1.EnvVar{
+						{Name: "NO_PROXY", Value: "user.local"},
+						{Name: "no_proxy", Value: ""},
+					},
+				},
+				{Name: "istio-proxy", Image: "istio/proxyv2"},
+			},
 		},
 	}
-	resp = rtxMutator.Handle(ctx, makeAdmissionRequest(t, optInPod, testNS))
+	req, raw := makeAdmissionRequest(t, optInPod, testNS)
+	resp = directMutator.Handle(ctx, req)
 	if !resp.Allowed || len(resp.Patches) == 0 {
-		t.Fatalf("expected opt-in pod to be patched, got allowed=%t patches=%d", resp.Allowed, len(resp.Patches))
+		t.Fatalf("expected opt-in pod patched")
 	}
-	patchJSON, _ := json.Marshal(resp.Patches)
-	patchStr := string(patchJSON)
-	wantTenantURL := "http://eproxy-overseas.tenant-a.svc.cluster.local:7890"
-	if !strings.Contains(patchStr, wantTenantURL) {
-		t.Fatalf("expected patch to contain %q, got %s", wantTenantURL, patchStr)
+	patched := applyResponsePatches(t, raw, resp)
+	if len(patched.Spec.InitContainers[0].Env) != 0 {
+		t.Fatalf("custom-init should be skipped, got %+v", patched.Spec.InitContainers[0].Env)
 	}
-	if !strings.Contains(patchStr, "localhost,.svc.cluster.local,.corp.internal") {
-		t.Fatalf("expected merged NO_PROXY in patch, got %s", patchStr)
+	if len(patched.Spec.InitContainers[1].Env) != 6 {
+		t.Fatalf("fetch initContainer should receive 6 env vars, got %+v", patched.Spec.InitContainers[1].Env)
 	}
-	if strings.Contains(patchStr, "ALL_PROXY") {
-		t.Fatalf("ALL_PROXY must never be injected, got %s", patchStr)
+	if len(patched.Spec.Containers[1].Env) != 0 {
+		t.Fatalf("istio-proxy sidecar should be skipped, got %+v", patched.Spec.Containers[1].Env)
 	}
-	if strings.Contains(patchStr, "/spec/initContainers/0/") {
-		t.Fatalf("devbox-init initContainer should be skipped, got %s", patchStr)
+	appEnvs := envMap(patched.Spec.Containers[0].Env)
+	wantURL := "http://eproxy-overseas.tenant-a.svc.cluster.local:7890"
+	if appEnvs["HTTP_PROXY"].Value != wantURL || appEnvs["HTTPS_PROXY"].Value != wantURL {
+		t.Fatalf("unexpected proxy URLs: %+v", appEnvs)
 	}
-	if !strings.Contains(patchStr, "/spec/initContainers/1/") {
-		t.Fatalf("user initContainer 'fetch' should be injected, got %s", patchStr)
+	if appEnvs["NO_PROXY"].Value != "localhost,.svc.cluster.local,.corp.internal,user.local" {
+		t.Fatalf("expected mandatory NO_PROXY merged ahead of user.local, got %q", appEnvs["NO_PROXY"].Value)
+	}
+	if appEnvs["no_proxy"].Value != "localhost,.svc.cluster.local,.corp.internal" {
+		t.Fatalf("expected empty no_proxy replaced with mandatory entries, got %q", appEnvs["no_proxy"].Value)
+	}
+	if _, hasAll := appEnvs["ALL_PROXY"]; hasAll {
+		t.Fatal("ALL_PROXY must never be injected")
 	}
 
-	// External proxy using authSecretRef resolves credentials on Pod injection.
+	// Reinvocation idempotency check: re-sending patched Pod yields 0 patches.
+	req2, _ := makeAdmissionRequest(t, patched, testNS)
+	resp2 := directMutator.Handle(ctx, req2)
+	if !resp2.Allowed || len(resp2.Patches) != 0 {
+		t.Fatalf("expected reinvocation on already-patched Pod to be idempotent (0 patches), got %d", len(resp2.Patches))
+	}
+
+	verifySecretKeyRefAndWarnings(t, ctx, directMutator)
+}
+
+func verifySecretKeyRefAndWarnings(t *testing.T, ctx context.Context, directMutator *PodMutator) {
+	t.Helper()
+	// External authSecretRef injects SecretKeyRef + $(HTTP_PROXY) expansion with ZERO plaintext secrets (SEC-01).
 	extPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   "ext-opt-in",
-			Labels: map[string]string{config.LabelProxy: "corp"},
+			Labels: map[string]string{v1alpha1.LabelProxy: "corp"},
 		},
-		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "app", Image: "ubuntu"}},
-		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: testContainerApp, Image: testImageUbuntu}}},
 	}
-	resp = rtxMutator.Handle(ctx, makeAdmissionRequest(t, extPod, testNS))
+	req, raw := makeAdmissionRequest(t, extPod, testNS)
+	resp := directMutator.Handle(ctx, req)
 	if !resp.Allowed || len(resp.Patches) == 0 {
-		t.Fatalf("expected external auth proxy pod to be patched")
+		t.Fatal("expected external SecretKeyRef pod patched")
 	}
-	extPatchJSON, _ := json.Marshal(resp.Patches)
-	if !strings.Contains(string(extPatchJSON), "http://user:pass@corp.example.com:3128") {
-		t.Fatalf("expected auth secret proxy URL in patch, got %s", string(extPatchJSON))
+	patchedExt := applyResponsePatches(t, raw, resp)
+	extEnvs := envMap(patchedExt.Spec.Containers[0].Env)
+	if extEnvs["HTTP_PROXY"].ValueFrom == nil || extEnvs["HTTP_PROXY"].ValueFrom.SecretKeyRef == nil ||
+		extEnvs["HTTP_PROXY"].ValueFrom.SecretKeyRef.Name != "corp-auth" ||
+		extEnvs["HTTP_PROXY"].ValueFrom.SecretKeyRef.Key != "HTTP_PROXY" {
+		t.Fatalf("expected SecretKeyRef for HTTP_PROXY, got %+v", extEnvs["HTTP_PROXY"])
 	}
-
-	// 2. H/B cluster (public proxy enabled, defaultEnabled=true):
-	//    Unmarked pod in tenant-b gets platform proxy; container with explicit HTTP_PROXY preserves it.
-	hbMutator := &PodMutator{
-		Client:    cl,
-		APIReader: cl,
-		Decoder:   admission.NewDecoder(s),
-		Config: config.RuntimeConfig{
-			DefaultInjectEnabled: true,
-			DefaultProxyURL:      testPlatformProxyURL,
-			MandatoryNoProxy:     []string{"localhost", ".svc.cluster.local"},
-			ExemptNamespaces:     config.DefaultExemptNamespaces(),
-		},
+	if extEnvs["http_proxy"].Value != "$(HTTP_PROXY)" || extEnvs["HTTPS_PROXY"].Value != "$(HTTP_PROXY)" ||
+		extEnvs["https_proxy"].Value != "$(HTTPS_PROXY)" {
+		t.Fatalf("expected dependent env expansion for lower/HTTPS vars, got %+v", extEnvs)
 	}
 
-	hbPod := &corev1.Pod{
+	// Scaled-to-zero EgressProxy emits clear non-blocking admission warning.
+	zeroPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "zero", Labels: map[string]string{v1alpha1.LabelProxy: "scaled-zero"}},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: testContainerApp, Image: testImageUbuntu}}},
+	}
+	req, _ = makeAdmissionRequest(t, zeroPod, testNS)
+	resp = directMutator.Handle(ctx, req)
+	if !resp.Allowed || len(resp.Warnings) == 0 {
+		t.Fatalf("expected warning when targeting 0-replica EgressProxy, got warnings=%v", resp.Warnings)
+	}
+
+	// Namespace labeled exempt=true is always skipped even when pod requests inject=true.
+	exemptPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "exempt-test", Labels: map[string]string{v1alpha1.LabelInject: v1alpha1.InjectTrue}},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: testContainerApp, Image: testImageUbuntu}}},
+	}
+	req, _ = makeAdmissionRequest(t, exemptPod, "labeled-exempt")
+	resp = directMutator.Handle(ctx, req)
+	if !resp.Allowed || len(resp.Patches) != 0 {
+		t.Fatalf("expected exempt-labeled namespace to skip injection, got patches=%d", len(resp.Patches))
+	}
+}
+
+func TestPodMutatorAirGappedAndExplicitEnv(t *testing.T) {
+	airgapCfg, err := engine.CompileConfig(engine.RawConfig{
+		DefaultInjectEnabled: true,
+		DefaultProxyURL:      testPlatformProxyURL,
+		MandatoryNoProxy:     []string{"localhost", ".svc.cluster.local"},
+		ExemptNamespaces:     engine.DefaultExemptNamespaces("egress-proxy-system"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	airgapMutator := &PodMutator{Config: airgapCfg, Store: engine.NewPolicyStore(airgapCfg)}
+	airgapPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "gpu-job"},
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{
@@ -342,35 +479,201 @@ func TestPodMutatorRTXAndHBScenarios(t *testing.T) {
 				{
 					Name:  "custom",
 					Image: "curl",
-					Env:   []corev1.EnvVar{{Name: envHTTPProxyUpper, Value: testManualProxyURL}},
+					Env: []corev1.EnvVar{
+						{Name: "HTTP_PROXY", Value: testManualProxyURL},
+						{Name: "NO_PROXY", Value: "extra.local"},
+					},
 				},
 			},
 		},
 	}
-	resp = hbMutator.Handle(ctx, makeAdmissionRequest(t, hbPod, "tenant-b"))
-	if !resp.Allowed || len(resp.Patches) == 0 {
-		t.Fatalf("expected H/B pod to be patched")
+	req, raw := makeAdmissionRequest(t, airgapPod, "tenant-b")
+	resp := airgapMutator.Handle(context.Background(), req)
+	patchedAG := applyResponsePatches(t, raw, resp)
+	workerEnvs := envMap(patchedAG.Spec.Containers[0].Env)
+	if workerEnvs["HTTP_PROXY"].Value != testPlatformProxyURL {
+		t.Fatalf("expected platform proxy on worker, got %+v", workerEnvs)
 	}
-	hbPatchJSON, _ := json.Marshal(resp.Patches)
-	hbPatchStr := string(hbPatchJSON)
-	if !strings.Contains(hbPatchStr, testPlatformProxyURL) {
-		t.Fatalf("expected platform proxy URL in patch, got %s", hbPatchStr)
+	customEnvs := envMap(patchedAG.Spec.Containers[1].Env)
+	if customEnvs["HTTP_PROXY"].Value != testManualProxyURL {
+		t.Fatalf("explicit HTTP_PROXY should be preserved, got %q", customEnvs["HTTP_PROXY"].Value)
 	}
-	// The second container already set HTTP_PROXY explicitly: ensure we only added NO_PROXY/no_proxy there.
-	if strings.Contains(hbPatchStr, "/spec/containers/1/env/1") && strings.Contains(hbPatchStr, `"HTTPS_PROXY"`) {
-		// Verify directly by running injectContainerProxyEnv on explicit container.
-		c := corev1.Container{
-			Name: "custom",
-			Env:  []corev1.EnvVar{{Name: envHTTPProxyUpper, Value: testManualProxyURL}},
+	if _, hasHTTPS := customEnvs["HTTPS_PROXY"]; hasHTTPS {
+		t.Fatal("should not inject HTTPS_PROXY when container explicitly sets HTTP_PROXY")
+	}
+	if customEnvs["NO_PROXY"].Value != "localhost,.svc.cluster.local,extra.local" {
+		t.Fatalf("expected mandatory NO_PROXY merged onto explicit container, got %q", customEnvs["NO_PROXY"].Value)
+	}
+}
+
+func buildRealisticBenchmarkPod(hostNetwork bool, labels map[string]string) *corev1.Pod {
+	annotations := make(map[string]string, 16)
+	for i := range 16 {
+		annotations[fmt.Sprintf("example.com/annotation-%02d", i)] = strings.Repeat("metadata-value-", 8)
+	}
+	volumes := make([]corev1.Volume, 0, 8)
+	mounts := make([]corev1.VolumeMount, 0, 8)
+	for i := range 8 {
+		name := fmt.Sprintf("vol-%02d", i)
+		volumes = append(volumes, corev1.Volume{
+			Name: name,
+			VolumeSource: corev1.VolumeSource{
+				EmptyDir: &corev1.EmptyDirVolumeSource{},
+			},
+		})
+		mounts = append(mounts, corev1.VolumeMount{
+			Name:      name,
+			MountPath: fmt.Sprintf("/mnt/data/%02d", i),
+		})
+	}
+	envs := make([]corev1.EnvVar, 0, 12)
+	for i := range 12 {
+		envs = append(envs, corev1.EnvVar{
+			Name:  fmt.Sprintf("APP_CONFIG_%02d", i),
+			Value: fmt.Sprintf("value-%02d-payload", i),
+		})
+	}
+	return &corev1.Pod{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "gpu-train-worker-0",
+			Namespace:   testNS,
+			Labels:      labels,
+			Annotations: annotations,
+		},
+		Spec: corev1.PodSpec{
+			HostNetwork: hostNetwork,
+			Volumes:     volumes,
+			InitContainers: []corev1.Container{
+				{
+					Name:         "bootstrap",
+					Image:        "registry.example.com/tools/bootstrap:v1.2.3",
+					Command:      []string{"/bin/sh", "-c", "echo init"},
+					VolumeMounts: mounts[:2],
+				},
+			},
+			Containers: []corev1.Container{
+				{
+					Name:         "trainer",
+					Image:        "registry.example.com/ml/pytorch:2.6.0-cuda12.4",
+					Command:      []string{"python3", "-m", "torch.distributed.run"},
+					Args:         []string{"--nproc_per_node=8", "train.py"},
+					Env:          envs,
+					VolumeMounts: mounts,
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("16"),
+							corev1.ResourceMemory: resource.MustParse("64Gi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("32"),
+							corev1.ResourceMemory: resource.MustParse("128Gi"),
+						},
+					},
+				},
+				{
+					Name:         "metrics-sidecar",
+					Image:        "registry.example.com/ops/exporter:v1.0.0",
+					VolumeMounts: mounts[:1],
+				},
+			},
+			Tolerations: []corev1.Toleration{
+				{Key: "nvidia.com/gpu", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+			},
+		},
+	}
+}
+
+func BenchmarkPodMutator(b *testing.B) {
+	cfg, err := engine.CompileConfig(engine.RawConfig{
+		DefaultInjectEnabled: true,
+		DefaultProxyURL:      testPlatformProxyURL,
+		MandatoryNoProxy:     engine.DefaultMandatoryNoProxy(),
+		ExemptNamespaces:     engine.DefaultExemptNamespaces("egress-proxy-system"),
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	store := engine.NewPolicyStore(cfg)
+	store.UpsertNamespace(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testNS}})
+	store.UpsertNamespace(&corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: testNSOff, Labels: map[string]string{v1alpha1.LabelInject: v1alpha1.InjectFalse}},
+	})
+	for i := range 10 {
+		var auto *bool
+		if i == 0 {
+			auto = new(true)
 		}
-		injectContainerProxyEnv(&c, testPlatformProxyURL, testPlatformProxyURL, "localhost")
-		for _, e := range c.Env {
-			if e.Name == envHTTPSProxyUpper || e.Name == envHTTPProxyLower {
-				t.Fatalf("explicit container should not receive injected proxy var %q", e.Name)
-			}
-			if e.Name == envHTTPProxyUpper && e.Value != testManualProxyURL {
-				t.Fatalf("explicit HTTP_PROXY was overwritten to %q", e.Value)
+		store.UpsertEgressProxy(&v1alpha1.EgressProxy{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("proxy-%02d", i), Namespace: testNS},
+			Spec: v1alpha1.EgressProxySpec{
+				Default:      i == 0,
+				AutoInject:   auto,
+				ExtraNoProxy: []string{".corp.internal", ".mirror.local"},
+				Workload: &v1alpha1.ProxyWorkloadSpec{
+					Image:     testProxyImage,
+					ProxyPort: 7890,
+				},
+			},
+			Status: v1alpha1.EgressProxyStatus{Ready: true},
+		})
+	}
+	m := &PodMutator{Config: cfg, Store: store}
+
+	injectPod := buildRealisticBenchmarkPod(false, nil)
+	injectRaw, _ := json.Marshal(injectPod)
+	injectReq := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{Namespace: testNS, Object: runtime.RawExtension{Raw: injectRaw}}}
+
+	skipPod := buildRealisticBenchmarkPod(false, nil)
+	skipPod.Namespace = testNSOff
+	skipRaw, _ := json.Marshal(skipPod)
+	skipReq := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{Namespace: testNSOff, Object: runtime.RawExtension{Raw: skipRaw}}}
+
+	hostNetPod := buildRealisticBenchmarkPod(true, nil)
+	hostNetRaw, _ := json.Marshal(hostNetPod)
+	hostNetReq := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{Namespace: testNS, Object: runtime.RawExtension{Raw: hostNetRaw}}}
+
+	ctx := context.Background()
+
+	b.Run("InjectTenant_10EPs", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			resp := m.Handle(ctx, injectReq)
+			if !resp.Allowed || len(resp.Patches) == 0 {
+				b.Fatalf("unexpected resp: allowed=%v patches=%d", resp.Allowed, len(resp.Patches))
 			}
 		}
-	}
+	})
+
+	b.Run("InjectTenant_Parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				resp := m.Handle(ctx, injectReq)
+				if !resp.Allowed || len(resp.Patches) == 0 {
+					b.Fatal("unexpected resp")
+				}
+			}
+		})
+	})
+
+	b.Run("SkipDisabledNS", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			resp := m.Handle(ctx, skipReq)
+			if !resp.Allowed || len(resp.Patches) != 0 {
+				b.Fatal("unexpected resp")
+			}
+		}
+	})
+
+	b.Run("SkipHostNetwork", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			resp := m.Handle(ctx, hostNetReq)
+			if !resp.Allowed || len(resp.Patches) != 0 {
+				b.Fatal("unexpected resp")
+			}
+		}
+	})
 }

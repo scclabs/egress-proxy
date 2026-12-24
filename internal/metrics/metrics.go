@@ -18,12 +18,16 @@ limitations under the License.
 package metrics
 
 import (
+	"sync/atomic"
+
 	"github.com/prometheus/client_golang/prometheus"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	"github.com/scclabs/egress-proxy/internal/engine"
 )
 
 var (
-	// InjectionsTotal counts Pod proxy injection decisions by outcome and reason.
+	// InjectionsTotal counts Pod proxy injection admission decisions by outcome and reason.
 	InjectionsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "egress_proxy_injections_total",
@@ -32,30 +36,80 @@ var (
 		[]string{"result", "reason"},
 	)
 
-	// WebhookDurationSeconds measures admission webhook handling latency.
+	// WebhookDurationSeconds measures admission webhook handling latency with sub-millisecond buckets.
 	WebhookDurationSeconds = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Name:    "egress_proxy_webhook_duration_seconds",
 			Help:    "Duration of egress-proxy admission webhook requests in seconds.",
-			Buckets: prometheus.DefBuckets,
+			Buckets: []float64{0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 3},
 		},
 		[]string{"webhook"},
 	)
 
-	// EgressProxyReady reports 1 when an EgressProxy resource is ready, 0 otherwise.
-	EgressProxyReady = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Name: "egress_proxy_ready",
-			Help: "Readiness state of each EgressProxy custom resource (1=ready, 0=not ready).",
-		},
+	egressProxyReadyDesc = prometheus.NewDesc(
+		"egress_proxy_ready",
+		"Readiness state of each live EgressProxy custom resource (1=ready, 0=not ready).",
 		[]string{"namespace", "name", "mode"},
+		nil,
 	)
+
+	defaultConflictsDesc = prometheus.NewDesc(
+		"egress_proxy_default_conflicts",
+		"Number of namespaces currently having multiple default EgressProxy custom resources.",
+		nil,
+		nil,
+	)
+
+	activeCollector = &policyStoreCollector{}
 )
+
+type policyStoreCollector struct {
+	store atomic.Pointer[engine.PolicyStore]
+}
+
+func (c *policyStoreCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- egressProxyReadyDesc
+	ch <- defaultConflictsDesc
+}
+
+func (c *policyStoreCollector) Collect(ch chan<- prometheus.Metric) {
+	store := c.store.Load()
+	if store == nil {
+		return
+	}
+	snap := store.Load()
+	for _, sample := range snap.Metrics {
+		val := 0.0
+		if sample.Ready {
+			val = 1.0
+		}
+		ch <- prometheus.MustNewConstMetric(
+			egressProxyReadyDesc,
+			prometheus.GaugeValue,
+			val,
+			sample.Namespace,
+			sample.Name,
+			sample.Mode,
+		)
+	}
+	ch <- prometheus.MustNewConstMetric(
+		defaultConflictsDesc,
+		prometheus.GaugeValue,
+		float64(len(snap.DefaultConflicts)),
+	)
+}
+
+// SetPolicyStore binds the live lock-free PolicyStore to the Prometheus collector.
+// Because metrics are emitted directly from the immutable snapshot on every scrape,
+// stale series can never leak across mode switches, CR deletions, or leader transitions.
+func SetPolicyStore(store *engine.PolicyStore) {
+	activeCollector.store.Store(store)
+}
 
 func init() {
 	ctrlmetrics.Registry.MustRegister(
 		InjectionsTotal,
 		WebhookDurationSeconds,
-		EgressProxyReady,
+		activeCollector,
 	)
 }

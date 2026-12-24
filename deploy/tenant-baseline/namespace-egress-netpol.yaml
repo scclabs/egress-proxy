@@ -1,6 +1,6 @@
 # Reference tenant Namespace security baseline (covers ALL Pods in the namespace,
-# including manually deployed spec.external proxies in addition to DevBox / EgressProxy Pods).
-# Replace <tenant-namespace> and any cluster-specific internal mirror CIDRs/namespaces before applying.
+# including manually deployed spec.external proxies in addition to EgressProxy Pods).
+# Replace <tenant-namespace> and uncomment cluster-specific internal mirror rules before applying.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -32,10 +32,10 @@ spec:
           port: 5353
         - protocol: TCP
           port: 5353
-    # 2. Same-namespace Pod communication (GPU Pods <-> tenant CPU proxy Pods)
+    # 2. Same-namespace Pod communication (workload Pods <-> tenant CPU proxy Pods)
     - to:
         - podSelector: {}
-    # 3. Cluster public egress proxy (H/B clusters with publicProxy.enabled=true)
+    # 3. Cluster public egress proxy (air-gapped clusters with publicProxy.enabled=true)
     - to:
         - namespaceSelector:
             matchLabels:
@@ -43,12 +43,12 @@ spec:
       ports:
         - protocol: TCP
           port: 3128
-    # 4. In-cluster Harbor / mirror namespace (adjust to cluster setup)
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: harbor
-    # 5. Public internet only (strictly excludes RFC1918, CGNAT, loopback, link-local, IMDS)
+    # 4. Optional: in-cluster container registry / package mirror namespace
+    # - to:
+    #     - namespaceSelector:
+    #         matchLabels:
+    #           kubernetes.io/metadata.name: <internal-registry-namespace>
+    # 5. Public internet only (strictly excludes RFC1918, CGNAT, loopback, link-local, IMDS, multicast, reserved)
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -56,21 +56,23 @@ spec:
               - 0.0.0.0/8
               - 10.0.0.0/8
               - 100.64.0.0/10
-              - 100.100.100.200/32
               - 127.0.0.0/8
               - 169.254.0.0/16
               - 172.16.0.0/12
               - 192.168.0.0/16
               - 198.18.0.0/15
+              - 224.0.0.0/4
               - 240.0.0.0/4
     - to:
         - ipBlock:
             cidr: "::/0"
             except:
+              - "::/128"
               - "::1/128"
+              - 100::/64
               - 64:ff9b::/96
               - 64:ff9b:1::/48
               - 2002::/16
               - fc00::/7
-              - fd00:ec2::254/128
               - fe80::/10
+              - ff00::/8

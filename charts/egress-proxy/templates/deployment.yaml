@@ -2,6 +2,7 @@
 {{- $ns := include "egress-proxy.namespace" . }}
 {{- $tag := default .Chart.AppVersion .Values.injector.image.tag }}
 {{- $defaultProxyURL := include "egress-proxy.effectiveDefaultProxyURL" . }}
+{{- $exemptCSV := include "egress-proxy.effectiveExemptNamespaces" . }}
 {{- $nodeSelPairs := list }}
 {{- range $k, $v := .Values.injector.tenantProxyNodeSelector }}
   {{- $nodeSelPairs = append $nodeSelPairs (printf "%s=%s" $k $v) }}
@@ -29,6 +30,7 @@ spec:
         {{- include "egress-proxy.selectorLabels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "egress-proxy.serviceAccountName" . }}
+      enableServiceLinks: false
       {{- with .Values.injector.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -41,6 +43,18 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if gt (int .Values.injector.replicas) 1 }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    control-plane: controller-manager
+                    {{- include "egress-proxy.selectorLabels" . | nindent 20 }}
+                topologyKey: kubernetes.io/hostname
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -51,9 +65,17 @@ spec:
         - name: manager
           image: {{ printf "%s:%s" .Values.injector.image.repository $tag | quote }}
           imagePullPolicy: {{ .Values.injector.image.pullPolicy }}
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
           args:
             - {{ printf "--leader-elect=%t" .Values.injector.leaderElection | quote }}
             - {{ printf "--health-probe-bind-address=:8081" | quote }}
+            - {{ printf "--max-concurrent-reconciles=%d" (int .Values.injector.maxConcurrentReconciles) | quote }}
+            - {{ printf "--kube-api-qps=%v" .Values.injector.kubeAPIQPS | quote }}
+            - {{ printf "--kube-api-burst=%d" (int .Values.injector.kubeAPIBurst) | quote }}
             {{- if .Values.metrics.enabled }}
             - {{ printf "--metrics-bind-address=:%d" (int .Values.metrics.port) | quote }}
             {{- else }}
@@ -66,28 +88,23 @@ spec:
             - "--webhook-port=-1"
             {{- end }}
             - {{ printf "--default-inject-enabled=%t" .Values.injector.defaultEnabled | quote }}
-            {{- if $defaultProxyURL }}
             - {{ printf "--default-proxy-url=%s" $defaultProxyURL | quote }}
-            {{- end }}
-            {{- if .Values.injector.mandatoryNoProxy }}
-            - {{ printf "--mandatory-no-proxy=%s" (join "," .Values.injector.mandatoryNoProxy) | quote }}
-            {{- end }}
-            {{- if .Values.injector.extraMandatoryNoProxy }}
-            - {{ printf "--extra-mandatory-no-proxy=%s" (join "," .Values.injector.extraMandatoryNoProxy) | quote }}
-            {{- end }}
-            {{- if .Values.injector.exemptNamespaces }}
-            - {{ printf "--exempt-namespaces=%s" (join "," .Values.injector.exemptNamespaces) | quote }}
-            {{- end }}
-            {{- if $nodeSelPairs }}
+            - {{ printf "--mandatory-no-proxy=%s" (join "," (default (list) .Values.injector.mandatoryNoProxy)) | quote }}
+            - {{ printf "--extra-mandatory-no-proxy=%s" (join "," (default (list) .Values.injector.extraMandatoryNoProxy)) | quote }}
+            - {{ printf "--exempt-namespaces=%s" $exemptCSV | quote }}
+            - {{ printf "--skip-init-containers=%s" (join "," (default (list) .Values.injector.skipInitContainers)) | quote }}
+            - {{ printf "--skip-containers=%s" (join "," (default (list) .Values.injector.skipContainers)) | quote }}
             - {{ printf "--tenant-proxy-node-selector=%s" (join "," $nodeSelPairs) | quote }}
-            {{- end }}
+            - {{ printf "--tenant-proxy-tolerations=%s" (join "," (default (list) .Values.injector.tenantProxyTolerations)) | quote }}
+            - {{ printf "--allowed-proxy-image-registries=%s" (join "," (default (list) .Values.injector.allowedProxyImageRegistries)) | quote }}
+            - {{ printf "--tenant-proxy-max-cpu=%s" .Values.injector.tenantProxyLimits.maxCPU | quote }}
+            - {{ printf "--tenant-proxy-max-memory=%s" .Values.injector.tenantProxyLimits.maxMemory | quote }}
+            - {{ printf "--tenant-proxy-max-ephemeral-storage=%s" .Values.injector.tenantProxyLimits.maxEphemeralStorage | quote }}
             - {{ printf "--enable-tenant-proxy-network-policy=%t" .Values.injector.tenantProxyNetworkPolicy.enabled | quote }}
-            {{- if .Values.injector.tenantProxyNetworkPolicy.blockedCIDRs }}
-            - {{ printf "--tenant-proxy-blocked-cidrs=%s" (join "," .Values.injector.tenantProxyNetworkPolicy.blockedCIDRs) | quote }}
-            {{- end }}
-            {{- if .Values.injector.skipInitContainers }}
-            - {{ printf "--skip-init-containers=%s" (join "," .Values.injector.skipInitContainers) | quote }}
-            {{- end }}
+            - {{ printf "--enable-ipv6-network-policy=%t" .Values.injector.tenantProxyNetworkPolicy.ipv6 | quote }}
+            - {{ printf "--enable-tenant-proxy-pdb=%t" .Values.injector.tenantProxyPDB.enabled | quote }}
+            - {{ printf "--tenant-proxy-blocked-cidrs=%s" (join "," (default (list) .Values.injector.tenantProxyNetworkPolicy.blockedCIDRs)) | quote }}
+            - {{ printf "--apiserver-endpoint-cidrs=%s" (join "," (default (list) .Values.injector.tenantProxyNetworkPolicy.apiServerEndpointCIDRs)) | quote }}
           ports:
             {{- if .Values.webhook.enabled }}
             - name: webhook
@@ -137,3 +154,20 @@ spec:
             secretName: {{ .Values.webhook.secretName }}
       {{- end }}
       terminationGracePeriodSeconds: 10
+{{- if and .Values.injector.pdb.enabled (gt (int .Values.injector.replicas) 1) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-controller-manager
+  namespace: {{ $ns }}
+  labels:
+    control-plane: controller-manager
+    {{- include "egress-proxy.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.injector.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      control-plane: controller-manager
+      {{- include "egress-proxy.selectorLabels" . | nindent 6 }}
+{{- end }}

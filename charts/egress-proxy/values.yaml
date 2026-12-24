@@ -1,14 +1,14 @@
 # Default values for egress-proxy.
 #
 # Cluster profile presets:
-#   - RTX direct-internet cluster (default): publicProxy.enabled=false, injector.defaultEnabled=false
-#   - H/B air-gapped GPU cluster:            publicProxy.enabled=true,  injector.defaultEnabled=true
+#   - Direct-egress cluster (default, e.g. RTX): publicProxy.enabled=false, injector.defaultEnabled=false
+#   - Air-gapped cluster (e.g. H/B):             publicProxy.enabled=true,  injector.defaultEnabled=true
 
 nameOverride: ""
 fullnameOverride: ""
 
-# Layer 1: Optional cluster-wide public forward proxy (regular domestic internet only).
-# Enable on air-gapped GPU clusters (H/B series); keep disabled on direct-internet clusters (RTX).
+# Layer 1: Optional cluster-wide public forward proxy (regular internet only).
+# Enable on air-gapped GPU clusters; keep disabled on direct-egress clusters.
 publicProxy:
   enabled: false
   replicas: 2
@@ -20,37 +20,56 @@ publicProxy:
     port: 3128
     # Must stay Cluster so workloads on air-gapped GPU nodes reach CPU-hosted proxy pods.
     internalTrafficPolicy: Cluster
-  # Pin to internet-capable CPU/Egress nodes on H/B clusters (e.g. {"network.scclabs.dev/egress": "internet"}).
+  # Pin to internet-capable CPU/Egress nodes on air-gapped clusters.
   nodeSelector: {}
   tolerations: []
   # UID/GID for squid non-root execution (ubuntu/squid uses proxy=13).
   runAsUser: 13
   runAsGroup: 13
-  # L7 Squid CONNECT allowed ports (never open arbitrary internal management ports).
+  # L7 Squid allowed plain HTTP destination ports.
+  allowedHttpPorts:
+    - 80
+  # L7 Squid CONNECT allowed destination ports (never open arbitrary internal management ports).
   allowedConnectPorts:
     - 443
   # Max concurrent connections per client source IP.
-  maxClientConnections: 256
-  # Extra internal/storage/management CIDRs blocked at both L7 ACL and L3 NetworkPolicy.
+  # Note: verify your CNI preserves client Pod source IPs (no Node SNAT) before lowering this value.
+  maxClientConnections: 1024
+  maxFileDescriptors: 65536
+  # Extra internal/storage/management/APIServer CIDRs blocked at both L7 ACL and L3 NetworkPolicy.
   blockedInternalCIDRs: []
   resources:
     requests:
       cpu: 200m
       memory: 256Mi
     limits:
-      cpu: "2"
+      # squid -N runs single-process; scale horizontally via replicas / HPA rather than over-allocating single-pod CPU.
+      cpu: "1"
       memory: 1Gi
+  hpa:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+  pdb:
+    enabled: true
+    minAvailable: 1
   networkPolicy:
     enabled: true
+    # Set false on IPv4-only clusters whose CNI rejects ::/0 ipBlock rules.
+    ipv6: true
     # Namespace selector allowed to reach publicProxy.service.port; empty allows all cluster namespaces.
     allowedClientNamespaceSelector: {}
-    # Set true on Cilium + NodeLocal DNSCache clusters to allow host :53 DNS egress.
+    # Set true on Cilium + NodeLocal DNSCache clusters to allow public proxy Pods to reach host :53 DNS.
     ciliumNodeLocalDNS: false
 
 # Operator: EgressProxy Controller + Pod Mutating / CRD Validating Webhooks.
 injector:
-  replicas: 1
+  replicas: 2
   leaderElection: true
+  maxConcurrentReconciles: 8
+  kubeAPIQPS: 100
+  kubeAPIBurst: 200
   image:
     repository: ghcr.io/scclabs/egress-proxy
     tag: ""
@@ -58,6 +77,9 @@ injector:
   imagePullSecrets: []
   nodeSelector: {}
   tolerations: []
+  pdb:
+    enabled: true
+    minAvailable: 1
   resources:
     requests:
       cpu: 50m
@@ -66,26 +88,40 @@ injector:
       cpu: 500m
       memory: 256Mi
   # Default namespace injection switch when neither NS label nor default EgressProxy.spec.autoInject is set.
-  # Set true on H/B air-gapped clusters, false on RTX direct-internet clusters.
+  # Set true on air-gapped clusters, false on direct-egress clusters.
   defaultEnabled: false
   # Override public proxy URL when using an external cluster proxy; when empty and publicProxy.enabled=true,
   # automatically resolves to http://<fullname>-public.<namespace>.svc.cluster.local:<publicProxy.service.port>.
   defaultProxyURL: ""
-  # NodeSelector enforced onto EgressProxy.spec.workload managed Deployments.
+  # NodeSelector enforced onto EgressProxy.spec.workload managed Deployments (e.g. dedicated egress CPU pool).
   tenantProxyNodeSelector: {}
+  # Tolerations enforced onto EgressProxy.spec.workload managed Deployments (e.g. ["egress=internet:NoSchedule"]).
+  tenantProxyTolerations: []
+  # Optional image registry allowlist for EgressProxy.spec.workload.image (empty permits any tenant image).
+  allowedProxyImageRegistries: []
+  # Per-container resource guardrails enforced on tenant EgressProxy workloads.
+  tenantProxyLimits:
+    maxCPU: "4"
+    maxMemory: "4Gi"
+    maxEphemeralStorage: "2Gi"
+  # Auto-reconcile PodDisruptionBudget (minAvailable: 1) for managed EgressProxy Deployments with replicas > 1.
+  tenantProxyPDB:
+    enabled: true
   # Auto-reconcile anti-SSRF NetworkPolicy (<name>-netpol) for each managed EgressProxy Deployment.
   tenantProxyNetworkPolicy:
     enabled: true
+    ipv6: true
     blockedCIDRs: []
+    apiServerEndpointCIDRs: []
+    # Set true on Cilium + NodeLocal DNSCache clusters to allow managed EgressProxy Pods to reach host :53 DNS.
     ciliumNodeLocalDNS: false
+  # Hard-exempt Kubernetes system namespaces (release namespace is automatically included).
   exemptNamespaces:
     - kube-system
     - kube-public
     - kube-node-lease
-    - egress-proxy-system
-    - devbox-system
-    - sshgw-system
-    - harbor
+  # Cluster-specific infrastructure namespaces to additionally exempt (e.g. registries, platform controllers).
+  extraExemptNamespaces: []
   mandatoryNoProxy:
     - localhost
     - 127.0.0.1
@@ -98,11 +134,12 @@ injector:
     - 192.168.0.0/16
     - 100.64.0.0/10
     - 169.254.0.0/16
-  # Additional in-cluster mirrors/services (e.g. Harbor, internal PyPI/HF mirror) appended to mandatoryNoProxy.
+  # Additional in-cluster mirrors/services (e.g. internal registry, PyPI/HF mirror) appended to mandatoryNoProxy.
   extraMandatoryNoProxy: []
-  # InitContainer names skipped during proxy environment injection.
-  skipInitContainers:
-    - devbox-init
+  # InitContainer names skipped during proxy environment injection (empty by default; configure per cluster).
+  skipInitContainers: []
+  # Regular container names (e.g. service-mesh/logging sidecars) skipped during proxy environment injection.
+  skipContainers: []
 
 webhook:
   enabled: true

@@ -48,6 +48,12 @@ jobs:
       - name: Run unit and envtest integration tests
         run: make test
 
+      - name: Run full automated E2E test suite
+        run: make test-e2e
+
+      - name: Run performance benchmarks
+        run: make bench
+
       - name: Build manager binary
         run: make build && go build ./...
 

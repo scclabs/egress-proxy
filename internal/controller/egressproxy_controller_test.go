@@ -18,23 +18,36 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	v1alpha1 "github.com/scclabs/egress-proxy/api/v1alpha1"
-	"github.com/scclabs/egress-proxy/internal/config"
+	"github.com/scclabs/egress-proxy/internal/engine"
+)
+
+const (
+	testNodeLabelKey = "egress-pool"
+	testNodeLabelVal = "internet"
+	testDummyImage   = "img:1"
 )
 
 func TestEgressProxyControllerEnvtest(t *testing.T) {
@@ -73,15 +86,27 @@ func TestEgressProxyControllerEnvtest(t *testing.T) {
 
 	verifyCRDCELValidation(t, ctx, k8sClient, ns.Name)
 
+	compiledCfg, err := engine.CompileConfig(engine.RawConfig{
+		TenantProxyNodeSelector: map[string]string{testNodeLabelKey: testNodeLabelVal},
+		TenantProxyTolerations: []corev1.Toleration{
+			{Key: testNodeLabelKey, Operator: corev1.TolerationOpEqual, Value: testNodeLabelVal, Effect: corev1.TaintEffectNoSchedule},
+		},
+		EnableTenantProxyNetworkPolicy: true,
+		EnableIPv6NetworkPolicy:        true,
+		EnableTenantProxyPDB:           true,
+		TenantProxyBlockedCIDRs:        []string{"203.0.113.0/24", "100.100.100.200/32"},
+		APIServerEndpointCIDRs:         []string{"198.51.100.10/32"},
+	})
+	if err != nil {
+		t.Fatalf("CompileConfig: %v", err)
+	}
+
 	reconciler := &EgressProxyReconciler{
 		Client:    k8sClient,
 		APIReader: k8sClient,
 		Scheme:    scheme,
-		Config: config.RuntimeConfig{
-			TenantProxyNodeSelector:        map[string]string{config.DefaultEgressNodeLabelKey: config.DefaultEgressNodeLabelValue},
-			EnableTenantProxyNetworkPolicy: true,
-			TenantProxyBlockedCIDRs:        []string{"10.243.0.0/16"},
-		},
+		Config:    compiledCfg,
+		Recorder:  events.NewFakeRecorder(32),
 	}
 
 	ep := &v1alpha1.EgressProxy{
@@ -99,7 +124,7 @@ func TestEgressProxyControllerEnvtest(t *testing.T) {
 				},
 				Replicas: new(int32(2)),
 				Volumes: []v1alpha1.ProxyVolume{
-					{Name: "tmp", MountPath: "/tmp", EmptyDir: &corev1.EmptyDirVolumeSource{}},
+					{Name: "tmp", MountPath: "/tmp", EmptyDir: &v1alpha1.ProxyEmptyDir{}},
 				},
 			},
 		},
@@ -121,8 +146,24 @@ func TestEgressProxyControllerEnvtest(t *testing.T) {
 	if err := k8sClient.Status().Update(ctx, dep); err != nil {
 		t.Fatalf("update Deployment status: %v", err)
 	}
-	if _, err := reconciler.Reconcile(ctx, req); err != nil {
-		t.Fatalf("second reconcile: %v", err)
+
+	// Steady-state zero-write idempotency check (RACE-01): ResourceVersion must NOT bump on repeated reconciles.
+	depKey := types.NamespacedName{Namespace: ns.Name, Name: v1alpha1.ManagedResourceName(ep.Name)}
+	if err := k8sClient.Get(ctx, depKey, dep); err != nil {
+		t.Fatal(err)
+	}
+	rvBefore := dep.ResourceVersion
+
+	for i := range 3 {
+		if _, err := reconciler.Reconcile(ctx, req); err != nil {
+			t.Fatalf("steady-state reconcile %d: %v", i, err)
+		}
+	}
+	if err := k8sClient.Get(ctx, depKey, dep); err != nil {
+		t.Fatal(err)
+	}
+	if dep.ResourceVersion != rvBefore {
+		t.Fatalf("steady-state reconcile triggered unnecessary Deployment write: RV %s -> %s", rvBefore, dep.ResourceVersion)
 	}
 
 	gotEP := &v1alpha1.EgressProxy{}
@@ -134,20 +175,103 @@ func TestEgressProxyControllerEnvtest(t *testing.T) {
 		t.Fatalf("unexpected EgressProxy status: %+v", gotEP.Status)
 	}
 
+	// Verify restarted-at annotation triggers Deployment PodTemplate update without changing spec.
+	gotEP.Annotations = map[string]string{v1alpha1.AnnotationRestartedAt: "2026-12-24T18:00:00Z"}
+	if err := k8sClient.Update(ctx, gotEP); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("restart reconcile: %v", err)
+	}
+	if err := k8sClient.Get(ctx, depKey, dep); err != nil {
+		t.Fatal(err)
+	}
+	if dep.Spec.Template.Annotations[v1alpha1.AnnotationRestartedAt] != "2026-12-24T18:00:00Z" {
+		t.Fatalf("expected restarted-at annotation propagated to PodTemplate, got %+v", dep.Spec.Template.Annotations)
+	}
+
+	verifyOwnershipConflictStatusWriteback(t, ctx, k8sClient, reconciler, ns.Name)
 	verifyExternalModeSwitch(t, ctx, k8sClient, reconciler, gotEP)
+	verifyTerminatingStatus(t, ctx, k8sClient, reconciler, gotEP)
 }
 
 func verifyCRDCELValidation(t *testing.T, ctx context.Context, k8sClient client.Client, ns string) {
 	t.Helper()
-	badCEL := &v1alpha1.EgressProxy{
-		ObjectMeta: metav1.ObjectMeta{Name: "bad-cel", Namespace: ns},
-		Spec: v1alpha1.EgressProxySpec{
-			AutoInject: new(true),
-			Workload:   &v1alpha1.ProxyWorkloadSpec{Image: "ubuntu/squid:latest", ProxyPort: 7890},
+	invalidCRs := []struct {
+		name string
+		ep   *v1alpha1.EgressProxy
+	}{
+		{
+			name: "autoInject without default",
+			ep: &v1alpha1.EgressProxy{
+				ObjectMeta: metav1.ObjectMeta{Name: "bad-cel", Namespace: ns},
+				Spec: v1alpha1.EgressProxySpec{
+					AutoInject: new(true),
+					Workload:   &v1alpha1.ProxyWorkloadSpec{Image: testDummyImage, ProxyPort: 7890},
+				},
+			},
+		},
+		{
+			name: "reserved name platform rejected by CRD CEL",
+			ep: &v1alpha1.EgressProxy{
+				ObjectMeta: metav1.ObjectMeta{Name: "platform", Namespace: ns},
+				Spec: v1alpha1.EgressProxySpec{
+					Workload: &v1alpha1.ProxyWorkloadSpec{Image: testDummyImage, ProxyPort: 7890},
+				},
+			},
+		},
+		{
+			name: "name over 49 chars rejected by CRD CEL",
+			ep: &v1alpha1.EgressProxy{
+				ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("a", 50), Namespace: ns},
+				Spec: v1alpha1.EgressProxySpec{
+					Workload: &v1alpha1.ProxyWorkloadSpec{Image: testDummyImage, ProxyPort: 7890},
+				},
+			},
+		},
+		{
+			name: "duplicate extraPorts port rejected by CRD CEL",
+			ep: &v1alpha1.EgressProxy{
+				ObjectMeta: metav1.ObjectMeta{Name: "dup-port", Namespace: ns},
+				Spec: v1alpha1.EgressProxySpec{
+					Workload: &v1alpha1.ProxyWorkloadSpec{
+						Image:     testDummyImage,
+						ProxyPort: 7890,
+						ExtraPorts: []v1alpha1.ProxyPort{
+							{Name: "socks5", Port: 7891},
+							{Name: "alt", Port: 7891},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "embedded credentials in external.httpProxy rejected by CRD CEL",
+			ep: &v1alpha1.EgressProxy{
+				ObjectMeta: metav1.ObjectMeta{Name: "embed-cred", Namespace: ns},
+				Spec: v1alpha1.EgressProxySpec{
+					External: &v1alpha1.ExternalProxySpec{
+						HTTPProxy: fmt.Sprintf("http://%s:%s@proxy.example.com:3128", "alice", "dummy"),
+					},
+				},
+			},
+		},
+		{
+			name: "extraNoProxy with newline/space rejected by CRD CEL",
+			ep: &v1alpha1.EgressProxy{
+				ObjectMeta: metav1.ObjectMeta{Name: "bad-noproxy", Namespace: ns},
+				Spec: v1alpha1.EgressProxySpec{
+					ExtraNoProxy: []string{"evil.com\nFOO=bar"},
+					Workload:     &v1alpha1.ProxyWorkloadSpec{Image: testDummyImage, ProxyPort: 7890},
+				},
+			},
 		},
 	}
-	if err := k8sClient.Create(ctx, badCEL); err == nil {
-		t.Fatal("expected CRD CEL validation to reject autoInject without default=true")
+
+	for _, tc := range invalidCRs {
+		if err := k8sClient.Create(ctx, tc.ep); err == nil {
+			t.Fatalf("expected CRD CEL validation to reject %q", tc.name)
+		}
 	}
 }
 
@@ -155,27 +279,65 @@ func verifyManagedWorkloadResources(
 	t *testing.T, ctx context.Context, k8sClient client.Client, ns, crName string,
 ) *appsv1.Deployment {
 	t.Helper()
+	dep := verifyManagedDeploymentHardening(t, ctx, k8sClient, ns, crName)
+	verifyManagedServicePDBAndNetPol(t, ctx, k8sClient, ns, crName)
+	return dep
+}
+
+func verifyManagedDeploymentHardening(
+	t *testing.T, ctx context.Context, k8sClient client.Client, ns, crName string,
+) *appsv1.Deployment {
+	t.Helper()
 	dep := &appsv1.Deployment{}
-	depKey := types.NamespacedName{Namespace: ns, Name: config.ManagedResourceName(crName)}
+	depKey := types.NamespacedName{Namespace: ns, Name: v1alpha1.ManagedResourceName(crName)}
 	if err := k8sClient.Get(ctx, depKey, dep); err != nil {
 		t.Fatalf("get managed Deployment: %v", err)
 	}
-	if dep.Spec.Template.Labels[config.LabelInject] != config.InjectFalse {
+	ps := dep.Spec.Template.Spec
+	if dep.Spec.Template.Labels[v1alpha1.LabelInject] != v1alpha1.InjectFalse {
 		t.Fatalf("expected managed Deployment pod label inject=false, got %+v", dep.Spec.Template.Labels)
 	}
-	if dep.Spec.Template.Spec.NodeSelector[config.DefaultEgressNodeLabelKey] != config.DefaultEgressNodeLabelValue {
-		t.Fatalf("expected CPU egress nodeSelector, got %+v", dep.Spec.Template.Spec.NodeSelector)
+	if ps.NodeSelector[testNodeLabelKey] != testNodeLabelVal {
+		t.Fatalf("expected CPU egress nodeSelector, got %+v", ps.NodeSelector)
 	}
-	if dep.Spec.Template.Spec.AutomountServiceAccountToken == nil || *dep.Spec.Template.Spec.AutomountServiceAccountToken {
+	if len(ps.Tolerations) != 1 || ps.Tolerations[0].Key != testNodeLabelKey {
+		t.Fatalf("expected tolerations propagated, got %+v", ps.Tolerations)
+	}
+	if ps.AutomountServiceAccountToken == nil || *ps.AutomountServiceAccountToken {
 		t.Fatal("expected AutomountServiceAccountToken=false")
 	}
-	if dep.Spec.Template.Spec.SecurityContext == nil || !*dep.Spec.Template.Spec.SecurityContext.RunAsNonRoot {
+	if ps.EnableServiceLinks == nil || *ps.EnableServiceLinks {
+		t.Fatal("expected EnableServiceLinks=false")
+	}
+	if ps.SecurityContext == nil || !*ps.SecurityContext.RunAsNonRoot {
 		t.Fatal("expected RunAsNonRoot=true")
 	}
-	if dep.Spec.Template.Spec.Affinity == nil || dep.Spec.Template.Spec.Affinity.PodAntiAffinity == nil {
+	if ps.Affinity == nil || ps.Affinity.PodAntiAffinity == nil {
 		t.Fatal("expected PodAntiAffinity for replicas=2")
 	}
+	c := ps.Containers[0]
+	if c.SecurityContext == nil || c.SecurityContext.ReadOnlyRootFilesystem == nil || !*c.SecurityContext.ReadOnlyRootFilesystem {
+		t.Fatal("expected ReadOnlyRootFilesystem=true by default")
+	}
+	if c.StartupProbe == nil {
+		t.Fatal("expected StartupProbe configured")
+	}
+	if _, hasEph := c.Resources.Limits[corev1.ResourceEphemeralStorage]; !hasEph {
+		t.Fatal("expected ephemeral-storage limit enforced")
+	}
+	wantEmptyLimit := resource.MustParse(engine.DefaultEmptyDirSizeLimit)
+	if len(ps.Volumes) != 1 || ps.Volumes[0].EmptyDir == nil || ps.Volumes[0].EmptyDir.SizeLimit == nil ||
+		ps.Volumes[0].EmptyDir.SizeLimit.Cmp(wantEmptyLimit) != 0 {
+		t.Fatalf("expected default emptyDir sizeLimit %s, got %+v", wantEmptyLimit.String(), ps.Volumes)
+	}
+	return dep
+}
 
+func verifyManagedServicePDBAndNetPol(
+	t *testing.T, ctx context.Context, k8sClient client.Client, ns, crName string,
+) {
+	t.Helper()
+	depKey := types.NamespacedName{Namespace: ns, Name: v1alpha1.ManagedResourceName(crName)}
 	svc := &corev1.Service{}
 	if err := k8sClient.Get(ctx, depKey, svc); err != nil {
 		t.Fatalf("get managed Service: %v", err)
@@ -184,48 +346,98 @@ func verifyManagedWorkloadResources(
 		t.Fatalf("unexpected Service ports: %+v", svc.Spec.Ports)
 	}
 
+	pdb := &policyv1.PodDisruptionBudget{}
+	if err := k8sClient.Get(ctx, depKey, pdb); err != nil {
+		t.Fatalf("get managed PodDisruptionBudget: %v", err)
+	}
+
 	np := &networkingv1.NetworkPolicy{}
-	npKey := types.NamespacedName{Namespace: ns, Name: config.ManagedNetPolName(crName)}
+	npKey := types.NamespacedName{Namespace: ns, Name: v1alpha1.ManagedNetPolName(crName)}
 	if err := k8sClient.Get(ctx, npKey, np); err != nil {
 		t.Fatalf("get managed NetworkPolicy: %v", err)
 	}
 	if len(np.Spec.Ingress) != 1 || len(np.Spec.Ingress[0].Ports) != 2 || len(np.Spec.Egress) != 3 {
 		t.Fatalf("unexpected NetworkPolicy spec: ingress=%+v egress=%d", np.Spec.Ingress, len(np.Spec.Egress))
 	}
-	return dep
+	v4Except := np.Spec.Egress[1].To[0].IPBlock.Except
+	if slices.Contains(v4Except, "100.100.100.200/32") {
+		t.Fatalf("expected redundant 100.100.100.200/32 folded into 100.64.0.0/10: %v", v4Except)
+	}
+	if !slices.Contains(v4Except, "224.0.0.0/4") || !slices.Contains(v4Except, "198.51.100.10/32") {
+		t.Fatalf("expected multicast and API server CIDRs in NetPol v4 except: %v", v4Except)
+	}
+}
+
+func verifyOwnershipConflictStatusWriteback(
+	t *testing.T, ctx context.Context, k8sClient client.Client, reconciler *EgressProxyReconciler, ns string,
+) {
+	t.Helper()
+	unmanaged := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.ManagedResourceName("conflict"), Namespace: ns},
+		Spec: appsv1.DeploymentSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "manual"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "manual"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "busybox"}}},
+			},
+		},
+	}
+	if err := k8sClient.Create(ctx, unmanaged); err != nil {
+		t.Fatal(err)
+	}
+	ep := &v1alpha1.EgressProxy{
+		ObjectMeta: metav1.ObjectMeta{Name: "conflict", Namespace: ns},
+		Spec: v1alpha1.EgressProxySpec{
+			Workload: &v1alpha1.ProxyWorkloadSpec{Image: testDummyImage, ProxyPort: 7890},
+		},
+	}
+	if err := k8sClient.Create(ctx, ep); err != nil {
+		t.Fatal(err)
+	}
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: ep.Name}}
+	if _, err := reconciler.Reconcile(ctx, req); err == nil {
+		t.Fatal("expected ownership conflict reconcile error")
+	}
+	if err := k8sClient.Get(ctx, req.NamespacedName, ep); err != nil {
+		t.Fatal(err)
+	}
+	if ep.Status.Ready || !meta.IsStatusConditionFalse(ep.Status.Conditions, v1alpha1.ConditionDeploymentReady) {
+		t.Fatalf("expected Ready=false and DeploymentReady=False written back on failure, got %+v", ep.Status)
+	}
 }
 
 func verifyExternalModeSwitch(
 	t *testing.T, ctx context.Context, k8sClient client.Client, reconciler *EgressProxyReconciler, ep *v1alpha1.EgressProxy,
 ) {
 	t.Helper()
-	authSec := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "ext-auth", Namespace: ep.Namespace},
-		Data:       map[string][]byte{"HTTP_PROXY": []byte("http://alice:secret@corp.example.com:3128")},
-	}
-	if err := k8sClient.Create(ctx, authSec); err != nil {
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ep.Namespace, Name: ep.Name}}
+	if err := k8sClient.Get(ctx, req.NamespacedName, ep); err != nil {
 		t.Fatal(err)
 	}
+	// Note: no Secret is even created or read by the controller; authSecretRef resolves via kubelet SecretKeyRef.
 	ep.Spec.Workload = nil
 	ep.Spec.External = &v1alpha1.ExternalProxySpec{
-		AuthSecretRef: &corev1.LocalObjectReference{Name: authSec.Name},
+		AuthSecretRef: &v1alpha1.ProxyAuthSecretRef{Name: "ext-auth"},
 	}
 	if err := k8sClient.Update(ctx, ep); err != nil {
 		t.Fatalf("update EgressProxy to External mode: %v", err)
 	}
 
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ep.Namespace, Name: ep.Name}}
 	if _, err := reconciler.Reconcile(ctx, req); err != nil {
 		t.Fatalf("external reconcile: %v", err)
 	}
 
-	depKey := types.NamespacedName{Namespace: ep.Namespace, Name: config.ManagedResourceName(ep.Name)}
-	npKey := types.NamespacedName{Namespace: ep.Namespace, Name: config.ManagedNetPolName(ep.Name)}
+	depKey := types.NamespacedName{Namespace: ep.Namespace, Name: v1alpha1.ManagedResourceName(ep.Name)}
+	npKey := types.NamespacedName{Namespace: ep.Namespace, Name: v1alpha1.ManagedNetPolName(ep.Name)}
 	if err := k8sClient.Get(ctx, depKey, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected stale Deployment deleted, got err=%v", err)
 	}
 	if err := k8sClient.Get(ctx, depKey, &corev1.Service{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected stale Service deleted, got err=%v", err)
+	}
+	if err := k8sClient.Get(ctx, depKey, &policyv1.PodDisruptionBudget{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected stale PDB deleted, got err=%v", err)
 	}
 	if err := k8sClient.Get(ctx, npKey, &networkingv1.NetworkPolicy{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected stale NetworkPolicy deleted, got err=%v", err)
@@ -234,8 +446,31 @@ func verifyExternalModeSwitch(
 	if err := k8sClient.Get(ctx, req.NamespacedName, ep); err != nil {
 		t.Fatal(err)
 	}
-	wantRedacted := "http://REDACTED@corp.example.com:3128"
-	if !ep.Status.Ready || ep.Status.Mode != v1alpha1.ModeExternal || ep.Status.HTTPProxyURL != wantRedacted {
+	wantDisplay := "secret://ext-auth/HTTP_PROXY"
+	if !ep.Status.Ready || ep.Status.Mode != v1alpha1.ModeExternal || ep.Status.HTTPProxyURL != wantDisplay {
 		t.Fatalf("unexpected external EgressProxy status: %+v", ep.Status)
+	}
+}
+
+func verifyTerminatingStatus(
+	t *testing.T, ctx context.Context, k8sClient client.Client, reconciler *EgressProxyReconciler, ep *v1alpha1.EgressProxy,
+) {
+	t.Helper()
+	ep.Finalizers = []string{"example.com/hold"}
+	if err := k8sClient.Update(ctx, ep); err != nil {
+		t.Fatal(err)
+	}
+	if err := k8sClient.Delete(ctx, ep); err != nil {
+		t.Fatal(err)
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ep.Namespace, Name: ep.Name}}
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("terminating reconcile: %v", err)
+	}
+	if err := k8sClient.Get(ctx, req.NamespacedName, ep); err != nil {
+		t.Fatal(err)
+	}
+	if ep.Status.Ready {
+		t.Fatalf("expected Ready=false while terminating, got %+v", ep.Status)
 	}
 }

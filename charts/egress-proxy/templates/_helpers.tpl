@@ -51,3 +51,8 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- printf "http://%s.%s.svc.cluster.local:%d" (include "egress-proxy.publicProxyName" .) (include "egress-proxy.namespace" .) (int .Values.publicProxy.service.port) -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "egress-proxy.effectiveExemptNamespaces" -}}
+{{- $list := concat (default (list) .Values.injector.exemptNamespaces) (default (list) .Values.injector.extraExemptNamespaces) (list (include "egress-proxy.namespace" .)) | uniq -}}
+{{- join "," $list -}}
+{{- end -}}

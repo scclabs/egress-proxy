@@ -132,7 +132,7 @@ jobs:
 
   chart:
     name: Publish OCI Helm Chart
-    needs: image
+    needs: [verify, image]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

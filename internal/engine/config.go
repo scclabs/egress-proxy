@@ -29,6 +29,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	v1alpha1 "github.com/scclabs/egress-proxy/api/v1alpha1"
 )
@@ -316,6 +317,12 @@ func ParseKVMap(raw string) (map[string]string, error) {
 		v = strings.TrimSpace(v)
 		if !ok || k == "" {
 			return nil, fmt.Errorf("invalid key=value entry %q", part)
+		}
+		if errs := validation.IsQualifiedName(k); len(errs) > 0 {
+			return nil, fmt.Errorf("invalid label key %q in %q: %s", k, part, strings.Join(errs, "; "))
+		}
+		if errs := validation.IsValidLabelValue(v); len(errs) > 0 {
+			return nil, fmt.Errorf("invalid label value %q in %q: %s", v, part, strings.Join(errs, "; "))
 		}
 		out[k] = v
 	}

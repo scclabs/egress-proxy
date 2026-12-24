@@ -49,11 +49,15 @@ const (
 
 var (
 	defaultEmptyDirLimit         = resource.MustParse(engine.DefaultEmptyDirSizeLimit)
+	maxEmptyDirLimit             = resource.MustParse(engine.MaxEmptyDirSizeLimit)
 	defaultEphemeralStorageLimit = resource.MustParse(engine.DefaultEphemeralStorageLimit)
 	defaultCPURequest            = resource.MustParse("100m")
 	defaultMemRequest            = resource.MustParse("128Mi")
 	defaultCPULimit              = resource.MustParse("1")
 	defaultMemLimit              = resource.MustParse("1Gi")
+	fallbackMaxCPU               = resource.MustParse(engine.DefaultTenantProxyMaxCPU)
+	fallbackMaxMem               = resource.MustParse(engine.DefaultTenantProxyMaxMemory)
+	fallbackMaxEph               = resource.MustParse(engine.DefaultTenantProxyMaxEphemeralStorage)
 )
 
 func managedSelectorLabels(crName string) map[string]string {
@@ -96,67 +100,113 @@ func effectiveStartupFailures(timeoutSecs *int32) int32 {
 	if timeoutSecs != nil && *timeoutSecs > 0 {
 		secs = *timeoutSecs
 	}
-	failures := secs / startupProbePeriod
+	failures := (secs + startupProbePeriod - 1) / startupProbePeriod
 	if failures < 1 {
 		return 1
 	}
 	return failures
 }
 
-func buildResources(spec *v1alpha1.ProxyResources) corev1.ResourceRequirements {
-	reqs := corev1.ResourceList{
-		corev1.ResourceCPU:    defaultCPURequest.DeepCopy(),
-		corev1.ResourceMemory: defaultMemRequest.DeepCopy(),
+func minQuantity(a, b resource.Quantity) resource.Quantity {
+	if a.Cmp(b) <= 0 {
+		return a.DeepCopy()
 	}
-	lims := corev1.ResourceList{
-		corev1.ResourceCPU:              defaultCPULimit.DeepCopy(),
-		corev1.ResourceMemory:           defaultMemLimit.DeepCopy(),
-		corev1.ResourceEphemeralStorage: defaultEphemeralStorageLimit.DeepCopy(),
-	}
+	return b.DeepCopy()
+}
 
-	if spec == nil {
-		return corev1.ResourceRequirements{Requests: reqs, Limits: lims}
+func maxQuantity(a, b resource.Quantity) resource.Quantity {
+	if a.Cmp(b) >= 0 {
+		return a.DeepCopy()
 	}
+	return b.DeepCopy()
+}
 
-	hasReq := spec.Requests != nil && (spec.Requests.CPU != nil || spec.Requests.Memory != nil || spec.Requests.EphemeralStorage != nil)
-	hasLim := spec.Limits != nil && (spec.Limits.CPU != nil || spec.Limits.Memory != nil || spec.Limits.EphemeralStorage != nil)
-	if !hasReq && !hasLim {
-		return corev1.ResourceRequirements{Requests: reqs, Limits: lims}
+func effectiveResourceCeilings(cfg *engine.CompiledConfig) (cpu, mem, eph resource.Quantity) {
+	cpu = fallbackMaxCPU
+	mem = fallbackMaxMem
+	eph = fallbackMaxEph
+	if cfg != nil {
+		if cfg.TenantProxyMaxCPU.Sign() > 0 {
+			cpu = cfg.TenantProxyMaxCPU
+		}
+		if cfg.TenantProxyMaxMemory.Sign() > 0 {
+			mem = cfg.TenantProxyMaxMemory
+		}
+		if cfg.TenantProxyMaxEphemeralStorage.Sign() > 0 {
+			eph = cfg.TenantProxyMaxEphemeralStorage
+		}
 	}
+	return cpu, mem, eph
+}
 
-	customReqs := corev1.ResourceList{}
-	if spec.Requests != nil {
+func buildResources(spec *v1alpha1.ProxyResources, cfg *engine.CompiledConfig) corev1.ResourceRequirements {
+	maxCPU, maxMem, maxEph := effectiveResourceCeilings(cfg)
+
+	defCPULim := minQuantity(defaultCPULimit, maxCPU)
+	defMemLim := minQuantity(defaultMemLimit, maxMem)
+	defEphLim := minQuantity(defaultEphemeralStorageLimit, maxEph)
+	defCPUReq := minQuantity(defaultCPURequest, defCPULim)
+	defMemReq := minQuantity(defaultMemRequest, defMemLim)
+
+	reqs := corev1.ResourceList{}
+	lims := corev1.ResourceList{}
+
+	if spec != nil && spec.Requests != nil {
 		if spec.Requests.CPU != nil {
-			customReqs[corev1.ResourceCPU] = spec.Requests.CPU.DeepCopy()
+			reqs[corev1.ResourceCPU] = spec.Requests.CPU.DeepCopy()
 		}
 		if spec.Requests.Memory != nil {
-			customReqs[corev1.ResourceMemory] = spec.Requests.Memory.DeepCopy()
+			reqs[corev1.ResourceMemory] = spec.Requests.Memory.DeepCopy()
 		}
 		if spec.Requests.EphemeralStorage != nil {
-			customReqs[corev1.ResourceEphemeralStorage] = spec.Requests.EphemeralStorage.DeepCopy()
+			reqs[corev1.ResourceEphemeralStorage] = spec.Requests.EphemeralStorage.DeepCopy()
+		}
+	}
+	if spec != nil && spec.Limits != nil {
+		if spec.Limits.CPU != nil {
+			lims[corev1.ResourceCPU] = spec.Limits.CPU.DeepCopy()
+		}
+		if spec.Limits.Memory != nil {
+			lims[corev1.ResourceMemory] = spec.Limits.Memory.DeepCopy()
+		}
+		if spec.Limits.EphemeralStorage != nil {
+			lims[corev1.ResourceEphemeralStorage] = spec.Limits.EphemeralStorage.DeepCopy()
 		}
 	}
 
-	customLims := corev1.ResourceList{}
-	if spec.Limits != nil {
-		if spec.Limits.CPU != nil {
-			customLims[corev1.ResourceCPU] = spec.Limits.CPU.DeepCopy()
+	// Always enforce CPU, memory, and ephemeral-storage limits bounded by cluster ceilings,
+	// and keep requests <= limits so managed Deployments never fail admission or run unbounded.
+	if _, ok := lims[corev1.ResourceCPU]; !ok {
+		lim := defCPULim
+		if req, hasReq := reqs[corev1.ResourceCPU]; hasReq {
+			lim = minQuantity(maxQuantity(defCPULim, req), maxCPU)
 		}
-		if spec.Limits.Memory != nil {
-			customLims[corev1.ResourceMemory] = spec.Limits.Memory.DeepCopy()
-		}
-		if spec.Limits.EphemeralStorage != nil {
-			customLims[corev1.ResourceEphemeralStorage] = spec.Limits.EphemeralStorage.DeepCopy()
-		}
+		lims[corev1.ResourceCPU] = lim
 	}
-	// Always cap ephemeral-storage so tenant proxy containers cannot fill shared CPU node disks.
-	if _, ok := customLims[corev1.ResourceEphemeralStorage]; !ok {
-		customLims[corev1.ResourceEphemeralStorage] = defaultEphemeralStorageLimit.DeepCopy()
+	if _, ok := lims[corev1.ResourceMemory]; !ok {
+		lim := defMemLim
+		if req, hasReq := reqs[corev1.ResourceMemory]; hasReq {
+			lim = minQuantity(maxQuantity(defMemLim, req), maxMem)
+		}
+		lims[corev1.ResourceMemory] = lim
+	}
+	if _, ok := lims[corev1.ResourceEphemeralStorage]; !ok {
+		lim := defEphLim
+		if req, hasReq := reqs[corev1.ResourceEphemeralStorage]; hasReq {
+			lim = minQuantity(maxQuantity(defEphLim, req), maxEph)
+		}
+		lims[corev1.ResourceEphemeralStorage] = lim
+	}
+	if _, ok := reqs[corev1.ResourceCPU]; !ok {
+		reqs[corev1.ResourceCPU] = minQuantity(defCPUReq, lims[corev1.ResourceCPU])
+	}
+	if _, ok := reqs[corev1.ResourceMemory]; !ok {
+		reqs[corev1.ResourceMemory] = minQuantity(defMemReq, lims[corev1.ResourceMemory])
 	}
 
 	return corev1.ResourceRequirements{
-		Requests: customReqs,
-		Limits:   customLims,
+		Requests: reqs,
+		Limits:   lims,
 	}
 }
 
@@ -228,10 +278,11 @@ func buildManagedDeployment(ep *v1alpha1.EgressProxy, cfg *engine.CompiledConfig
 	volumes := make([]corev1.Volume, 0, len(w.Volumes))
 	mounts := make([]corev1.VolumeMount, 0, len(w.Volumes))
 	for _, v := range w.Volumes {
+		readOnly := v.ReadOnly || v.SecretName != "" || v.ConfigMapName != ""
 		mounts = append(mounts, corev1.VolumeMount{
 			Name:      v.Name,
 			MountPath: v.MountPath,
-			ReadOnly:  v.ReadOnly,
+			ReadOnly:  readOnly,
 		})
 		vol := corev1.Volume{Name: v.Name}
 		switch {
@@ -253,7 +304,7 @@ func buildManagedDeployment(ep *v1alpha1.EgressProxy, cfg *engine.CompiledConfig
 					medium = corev1.StorageMediumMemory
 				}
 				if v.EmptyDir.SizeLimit != nil && v.EmptyDir.SizeLimit.Sign() > 0 {
-					sizeLimit = v.EmptyDir.SizeLimit.DeepCopy()
+					sizeLimit = minQuantity(*v.EmptyDir.SizeLimit, maxEmptyDirLimit)
 				}
 			}
 			vol.VolumeSource = corev1.VolumeSource{
@@ -340,7 +391,7 @@ func buildManagedDeployment(ep *v1alpha1.EgressProxy, cfg *engine.CompiledConfig
 							Args:         slices.Clone(w.Args),
 							Env:          buildContainerEnv(w.Env),
 							Ports:        ports,
-							Resources:    buildResources(w.Resources),
+							Resources:    buildResources(w.Resources, cfg),
 							VolumeMounts: mounts,
 							SecurityContext: &corev1.SecurityContext{
 								AllowPrivilegeEscalation: new(false),
@@ -432,6 +483,14 @@ func buildManagedNetworkPolicy(ep *v1alpha1.EgressProxy, cfg *engine.CompiledCon
 		})
 	}
 
+	var blockedV4, blockedV6 []string
+	enableIPv6 := false
+	if cfg != nil {
+		blockedV4 = slices.Clone(cfg.BlockedCIDRsV4)
+		blockedV6 = slices.Clone(cfg.BlockedCIDRsV6)
+		enableIPv6 = cfg.EnableIPv6NetworkPolicy
+	}
+
 	egressRules := []networkingv1.NetworkPolicyEgressRule{
 		{
 			To: []networkingv1.NetworkPolicyPeer{
@@ -459,15 +518,15 @@ func buildManagedNetworkPolicy(ep *v1alpha1.EgressProxy, cfg *engine.CompiledCon
 		},
 		{
 			To: []networkingv1.NetworkPolicyPeer{
-				{IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0", Except: slices.Clone(cfg.BlockedCIDRsV4)}},
+				{IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0", Except: blockedV4}},
 			},
 		},
 	}
 
-	if cfg.EnableIPv6NetworkPolicy {
+	if enableIPv6 {
 		egressRules = append(egressRules, networkingv1.NetworkPolicyEgressRule{
 			To: []networkingv1.NetworkPolicyPeer{
-				{IPBlock: &networkingv1.IPBlock{CIDR: "::/0", Except: slices.Clone(cfg.BlockedCIDRsV6)}},
+				{IPBlock: &networkingv1.IPBlock{CIDR: "::/0", Except: blockedV6}},
 			},
 		})
 	}

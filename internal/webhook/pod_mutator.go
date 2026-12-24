@@ -95,6 +95,11 @@ func (m *PodMutator) Handle(_ context.Context, req admission.Request) admission.
 		metrics.WebhookDurationSeconds.WithLabelValues("mutate-pod").Observe(time.Since(start).Seconds())
 	}()
 
+	if m.Config == nil {
+		metrics.InjectionsTotal.WithLabelValues("error", "unconfigured").Inc()
+		return admission.Allowed("injector unconfigured")
+	}
+
 	// Ultra-fast short-circuit before decoding raw JSON when req.Namespace is already exempt.
 	if req.Namespace != "" && m.Config.IsExemptNamespace(req.Namespace) {
 		metrics.InjectionsTotal.WithLabelValues("skip", "exempt-namespace").Inc()

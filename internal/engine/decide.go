@@ -124,6 +124,10 @@ func ResolveDecision(in DecisionInput) Decision {
 		case InjectOff:
 			enabled = false
 		default:
+			if in.NamespaceInjectState == InjectInvalid && warning == "" {
+				warning = fmt.Sprintf("egress-proxy: namespace has invalid %s label value (expected %q or %q); ignored",
+					v1alpha1.LabelInject, v1alpha1.InjectTrue, v1alpha1.InjectFalse)
+			}
 			if in.DefaultTenantProxy != "" && in.DefaultTenantAuto != nil {
 				enabled = *in.DefaultTenantAuto
 			} else {

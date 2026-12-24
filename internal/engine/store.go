@@ -98,10 +98,11 @@ type proxyRecord struct {
 type PolicyStore struct {
 	cfg *CompiledConfig
 
-	mu         sync.Mutex
-	namespaces map[string]NamespacePolicy
-	proxies    map[ProxyKey]*proxyRecord
-	syncChecks []cache.InformerSynced
+	mu             sync.Mutex
+	namespaces     map[string]NamespacePolicy
+	proxies        map[ProxyKey]*proxyRecord
+	syncChecks     []cache.InformerSynced
+	onProxyDeleted func(namespace, name string)
 
 	snap atomic.Pointer[PolicySnapshot]
 }
@@ -127,11 +128,22 @@ func (s *PolicyStore) Load() *PolicySnapshot {
 	return s.snap.Load()
 }
 
+// SetOnProxyDeleted registers an optional callback invoked when an EgressProxy
+// is deleted from the informer cache.
+func (s *PolicyStore) SetOnProxyDeleted(fn func(namespace, name string)) {
+	s.mu.Lock()
+	s.onProxyDeleted = fn
+	s.mu.Unlock()
+}
+
 // HasSynced reports whether all attached informer event handlers have completed initial synchronization.
 func (s *PolicyStore) HasSynced() bool {
 	s.mu.Lock()
 	checks := slices.Clone(s.syncChecks)
 	s.mu.Unlock()
+	if len(checks) == 0 {
+		return false
+	}
 	for _, fn := range checks {
 		if !fn() {
 			return false
@@ -141,6 +153,8 @@ func (s *PolicyStore) HasSynced() bool {
 }
 
 // UpsertNamespace updates Namespace injection/exempt state and publishes a new immutable snapshot.
+// Namespaces with default (zero-value) policy are omitted from the map to avoid O(N^2) startup
+// map copies and unnecessary steady-state memory overhead in large clusters.
 func (s *PolicyStore) UpsertNamespace(ns *corev1.Namespace) {
 	if ns == nil {
 		return
@@ -152,7 +166,16 @@ func (s *PolicyStore) UpsertNamespace(ns *corev1.Namespace) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if cur, ok := s.namespaces[ns.Name]; ok && cur == pol {
+	cur, ok := s.namespaces[ns.Name]
+	if pol == (NamespacePolicy{}) {
+		if !ok {
+			return
+		}
+		delete(s.namespaces, ns.Name)
+		s.publishLocked()
+		return
+	}
+	if ok && cur == pol {
 		return
 	}
 	s.namespaces[ns.Name] = pol
@@ -179,6 +202,9 @@ func (s *PolicyStore) UpsertEgressProxy(ep *v1alpha1.EgressProxy) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if cur, ok := s.proxies[rec.key]; ok && proxyRecordEqual(cur, rec) {
+		return
+	}
 	s.proxies[rec.key] = rec
 	s.publishLocked()
 }
@@ -187,12 +213,20 @@ func (s *PolicyStore) UpsertEgressProxy(ep *v1alpha1.EgressProxy) {
 func (s *PolicyStore) DeleteEgressProxy(namespace, name string) {
 	key := ProxyKey{Namespace: namespace, Name: name}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	cb := s.onProxyDeleted
 	if _, ok := s.proxies[key]; !ok {
+		s.mu.Unlock()
+		if cb != nil {
+			cb(namespace, name)
+		}
 		return
 	}
 	delete(s.proxies, key)
 	s.publishLocked()
+	s.mu.Unlock()
+	if cb != nil {
+		cb(namespace, name)
+	}
 }
 
 // SyncWithManager attaches lightweight Informer EventHandlers for Namespace and EgressProxy
@@ -396,6 +430,40 @@ func (s *PolicyStore) publishLocked() {
 		DefaultConflicts: conflicts,
 		Metrics:          metricsSamples,
 	})
+}
+
+func proxyRecordEqual(a, b *proxyRecord) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.key != b.key || a.mode != b.mode || a.isDefault != b.isDefault ||
+		a.deleting != b.deleting || a.ready != b.ready || !a.createdAt.Equal(b.createdAt) {
+		return false
+	}
+	if (a.autoInject == nil) != (b.autoInject == nil) {
+		return false
+	}
+	if a.autoInject != nil && *a.autoInject != *b.autoInject {
+		return false
+	}
+	return compiledTargetEqual(a.target, b.target)
+}
+
+func compiledTargetEqual(a, b *CompiledTarget) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.HTTPURL != b.HTTPURL || a.HTTPSURL != b.HTTPSURL || a.MergedNoProxy != b.MergedNoProxy ||
+		a.Ready != b.Ready || a.ReplicasZero != b.ReplicasZero || a.InvalidReason != b.InvalidReason {
+		return false
+	}
+	if (a.AuthSecretRef == nil) != (b.AuthSecretRef == nil) {
+		return false
+	}
+	if a.AuthSecretRef != nil && *a.AuthSecretRef != *b.AuthSecretRef {
+		return false
+	}
+	return true
 }
 
 func extractNamespace(obj any) (*corev1.Namespace, bool) {

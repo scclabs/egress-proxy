@@ -48,13 +48,13 @@ var (
 		netip.MustParsePrefix("240.0.0.0/4"),
 	}
 
-	// defaultNetPolBlockedV6 blocks unspecified, loopback, NAT64, discard,
-	// 6to4, ULA (contains AWS IPv6 IMDS fd00:ec2::254/128), link-local, and multicast IPv6 space.
+	// defaultNetPolBlockedV6 blocks unspecified, loopback, deprecated IPv4-compatible (::/96),
+	// NAT64, discard, 6to4, ULA (contains AWS IPv6 IMDS fd00:ec2::254/128), link-local,
+	// and multicast IPv6 space.
 	// Note: IPv4-mapped IPv6 (::ffff:0:0/96) is rejected by Kubernetes NetworkPolicy validation
 	// because IPv4-mapped traffic is evaluated against the IPv4 ipBlock rules.
 	defaultNetPolBlockedV6 = []netip.Prefix{
-		netip.MustParsePrefix("::/128"),
-		netip.MustParsePrefix("::1/128"),
+		netip.MustParsePrefix("::/96"),
 		netip.MustParsePrefix("64:ff9b::/96"),
 		netip.MustParsePrefix("64:ff9b:1::/48"),
 		netip.MustParsePrefix("100::/64"),
@@ -64,9 +64,9 @@ var (
 		netip.MustParsePrefix("ff00::/8"),
 	}
 
-	// forbiddenProxyURLPrefixes rejects loopback, unspecified, link-local, multicast,
-	// NAT64/6to4, and cloud IMDS endpoints in ValidateProxyURL while still permitting
-	// legitimate in-cluster RFC1918 Service ClusterIPs.
+	// forbiddenProxyURLPrefixes rejects loopback, unspecified, deprecated IPv4-compatible (::/96),
+	// link-local, multicast, NAT64/6to4, and cloud IMDS endpoints in ValidateProxyURL while still
+	// permitting legitimate in-cluster RFC1918 Service ClusterIPs.
 	forbiddenProxyURLPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),
 		netip.MustParsePrefix("100.100.100.200/32"),
@@ -74,8 +74,7 @@ var (
 		netip.MustParsePrefix("169.254.0.0/16"),
 		netip.MustParsePrefix("224.0.0.0/4"),
 		netip.MustParsePrefix("240.0.0.0/4"),
-		netip.MustParsePrefix("::/128"),
-		netip.MustParsePrefix("::1/128"),
+		netip.MustParsePrefix("::/96"),
 		netip.MustParsePrefix("64:ff9b::/96"),
 		netip.MustParsePrefix("64:ff9b:1::/48"),
 		netip.MustParsePrefix("100::/64"),
@@ -136,7 +135,12 @@ func ValidateProxyURL(raw string, allowCredentials bool) error {
 
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return fmt.Errorf("parse proxy URL: %w", err)
+		// Strip *url.Error.URL so malformed URLs containing embedded credentials
+		// can never leak secrets into logs, status conditions, or admission warnings.
+		if uErr, ok := err.(*url.Error); ok && uErr.Err != nil {
+			return fmt.Errorf("parse proxy URL: %w", uErr.Err)
+		}
+		return fmt.Errorf("parse proxy URL: invalid syntax")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
@@ -167,7 +171,10 @@ func ValidateProxyURL(raw string, allowCredentials bool) error {
 	}
 
 	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
-		addr = addr.WithZone("").Unmap()
+		if addr.Zone() != "" {
+			return fmt.Errorf("proxy URL IP %q must not contain an IPv6 zone identifier", host)
+		}
+		addr = addr.Unmap()
 		for _, pfx := range forbiddenProxyURLPrefixes {
 			if pfx.Contains(addr) {
 				return fmt.Errorf("proxy URL IP %q targets a forbidden loopback, link-local, multicast, or metadata range", host)
@@ -257,12 +264,15 @@ func SanitizeProxyURL(raw string) string {
 // ValidateImageAllowed enforces an optional cluster-wide container image registry allowlist.
 // When allowedRegistries is empty, all image references are permitted (BYOP default).
 func ValidateImageAllowed(image string, allowedRegistries []string) error {
-	if len(allowedRegistries) == 0 {
-		return nil
-	}
 	img := strings.TrimSpace(image)
 	if img == "" {
 		return fmt.Errorf("image must not be empty")
+	}
+	if strings.ContainsAny(img, " \t\r\n") {
+		return fmt.Errorf("image must not contain whitespace or control characters")
+	}
+	if len(allowedRegistries) == 0 {
+		return nil
 	}
 	reg := extractImageRegistry(img)
 	lowerImg := strings.ToLower(img)
@@ -279,10 +289,11 @@ func extractImageRegistry(image string) string {
 	if !hasSlash {
 		return "docker.io"
 	}
-	if !strings.ContainsAny(first, ".:") && first != localhostHost {
+	firstLower := strings.ToLower(first)
+	if !strings.ContainsAny(firstLower, ".:") && firstLower != localhostHost {
 		return "docker.io"
 	}
-	return strings.ToLower(first)
+	return firstLower
 }
 
 // FoldCIDRs deduplicates prefixes, eliminates any prefix strictly contained inside a broader prefix

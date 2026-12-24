@@ -30,8 +30,10 @@ import (
 )
 
 const (
-	testTenantProxy = "overseas"
-	testOlderProxy  = "zeta"
+	testTenantProxy   = "overseas"
+	testOlderProxy    = "zeta"
+	testTenantNS      = "tenant-a"
+	reasonClusterPlat = "cluster-default-platform"
 )
 
 func TestMergeNoProxyAndExistingMerge(t *testing.T) {
@@ -103,6 +105,9 @@ func TestValidateProxyURLSecurity(t *testing.T) {
 		"http://127.0.0.1:7890",
 		"http://[::1]:7890",
 		"http://[::]:7890",
+		"http://[::169.254.169.254]:80",
+		"http://[::127.0.0.1]:80",
+		"http://[2001:db8::1%25eth0]:80",
 		"http://0.0.0.0:7890",
 		"http://0.1.2.3:7890",
 		"http://169.254.169.254:80",
@@ -137,6 +142,14 @@ func TestValidateProxyURLSecurity(t *testing.T) {
 		if err := ValidateProxyURL(u, true); err == nil {
 			t.Errorf("ValidateProxyURL(%q) expected error, got nil", u)
 		}
+	}
+
+	// Malformed URL containing credentials must never leak credentials in the error message.
+	secretToken := "SuperSecretPass999"
+	if err := ValidateProxyURL("http://alice:"+secretToken+"@bad[host:3128", true); err == nil {
+		t.Fatal("expected malformed URL error, got nil")
+	} else if strings.Contains(err.Error(), secretToken) {
+		t.Fatalf("ValidateProxyURL error leaked credentials: %q", err.Error())
 	}
 }
 
@@ -174,6 +187,12 @@ func TestCompileConfigFailFastAndParsers(t *testing.T) {
 	if _, err := ParseTolerations("key=val:BogusEffect"); err == nil {
 		t.Fatal("expected invalid toleration effect to error")
 	}
+	if _, err := ParseKVMap("bad key=value"); err == nil {
+		t.Fatal("expected invalid label key in ParseKVMap to error")
+	}
+	if _, err := ParseKVMap("egress-pool=bad value"); err == nil {
+		t.Fatal("expected invalid label value in ParseKVMap to error")
+	}
 
 	cfg, err := CompileConfig(RawConfig{
 		DefaultInjectEnabled:           true,
@@ -196,7 +215,7 @@ func TestCompileConfigFailFastAndParsers(t *testing.T) {
 		!slices.Contains(cfg.BlockedCIDRsV4, "198.51.100.11/32") || !slices.Contains(cfg.BlockedCIDRsV4, "224.0.0.0/4") {
 		t.Fatalf("missing expected v4 blocked CIDRs: %v", cfg.BlockedCIDRsV4)
 	}
-	if !slices.Contains(cfg.BlockedCIDRsV6, "::/128") || !slices.Contains(cfg.BlockedCIDRsV6, "ff00::/8") {
+	if !slices.Contains(cfg.BlockedCIDRsV6, "::/96") || !slices.Contains(cfg.BlockedCIDRsV6, "ff00::/8") {
 		t.Fatalf("missing expected v6 blocked CIDRs: %v", cfg.BlockedCIDRsV6)
 	}
 }
@@ -204,6 +223,12 @@ func TestCompileConfigFailFastAndParsers(t *testing.T) {
 func TestValidateImageAllowed(t *testing.T) {
 	if err := ValidateImageAllowed("ubuntu/squid:latest", nil); err != nil {
 		t.Fatalf("empty allowlist should permit any image, got %v", err)
+	}
+	if err := ValidateImageAllowed("   ", nil); err == nil {
+		t.Fatal("whitespace-only image must be rejected")
+	}
+	if err := ValidateImageAllowed("registry.corp.example/proxy:v1 --extra", nil); err == nil {
+		t.Fatal("image containing whitespace must be rejected")
 	}
 	allow := []string{"registry.corp.example", "ghcr.io/myorg"}
 	if err := ValidateImageAllowed("registry.corp.example/proxy:v1", allow); err != nil {
@@ -217,6 +242,10 @@ func TestValidateImageAllowed(t *testing.T) {
 	}
 	if err := ValidateImageAllowed("docker.io/library/nginx:latest", allow); err == nil {
 		t.Fatal("expected disallowed registry to fail")
+	}
+	// Uppercase LOCALHOST must not be misclassified as docker.io.
+	if err := ValidateImageAllowed("LOCALHOST/evil:v1", []string{"docker.io"}); err == nil {
+		t.Fatal("expected uppercase LOCALHOST image to be rejected when only docker.io is allowed")
 	}
 }
 
@@ -296,7 +325,7 @@ func TestResolveDecisionMatrix(t *testing.T) {
 		{
 			name: "air-gapped default falls back to platform public proxy",
 			in:   DecisionInput{ClusterDefaultEnabled: true, PlatformProxyEnabled: true},
-			want: Decision{Inject: true, Kind: TargetPlatform, Reason: "cluster-default-platform"},
+			want: Decision{Inject: true, Kind: TargetPlatform, Reason: reasonClusterPlat},
 		},
 		{
 			name: "air-gapped tenant default overridden to platform by training pod",
@@ -347,7 +376,17 @@ func TestResolveDecisionMatrix(t *testing.T) {
 				PlatformProxyEnabled:  true,
 				PodInjectLabel:        "yes",
 			},
-			want:        Decision{Inject: true, Kind: TargetPlatform, Reason: "cluster-default-platform"},
+			want:        Decision{Inject: true, Kind: TargetPlatform, Reason: reasonClusterPlat},
+			wantWarning: true,
+		},
+		{
+			name: "Invalid namespace inject label emits warning and falls back to defaults",
+			in: DecisionInput{
+				ClusterDefaultEnabled: true,
+				PlatformProxyEnabled:  true,
+				NamespaceInjectState:  InjectInvalid,
+			},
+			want:        Decision{Inject: true, Kind: TargetPlatform, Reason: reasonClusterPlat},
 			wantWarning: true,
 		},
 	}
@@ -378,6 +417,16 @@ func TestPolicyStoreDeterministicDefaultsAndTrimTransform(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := NewPolicyStore(cfg)
+	if store.HasSynced() {
+		t.Fatal("expected HasSynced() to be false before informer registrations")
+	}
+
+	// Unlabeled namespaces must not be retained in the snapshot map or trigger snapshot churn.
+	snapBefore := store.Load()
+	store.UpsertNamespace(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "plain-ns"}})
+	if store.Load() != snapBefore || len(store.Load().Namespaces) != 0 {
+		t.Fatal("expected unlabeled namespace to be omitted without publishing a new snapshot")
+	}
 
 	ns := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
@@ -403,7 +452,7 @@ func TestPolicyStoreDeterministicDefaultsAndTrimTransform(t *testing.T) {
 	t1 := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	t2 := metav1.NewTime(time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC))
 	epNewer := &v1alpha1.EgressProxy{
-		ObjectMeta: metav1.ObjectMeta{Name: "alpha", Namespace: "tenant-a", CreationTimestamp: t2},
+		ObjectMeta: metav1.ObjectMeta{Name: "alpha", Namespace: testTenantNS, CreationTimestamp: t2},
 		Spec: v1alpha1.EgressProxySpec{
 			Default:  true,
 			Workload: &v1alpha1.ProxyWorkloadSpec{Image: "img:1", ProxyPort: 7890},
@@ -411,7 +460,7 @@ func TestPolicyStoreDeterministicDefaultsAndTrimTransform(t *testing.T) {
 		Status: v1alpha1.EgressProxyStatus{Ready: true},
 	}
 	epOlder := &v1alpha1.EgressProxy{
-		ObjectMeta: metav1.ObjectMeta{Name: testOlderProxy, Namespace: "tenant-a", CreationTimestamp: t1},
+		ObjectMeta: metav1.ObjectMeta{Name: testOlderProxy, Namespace: testTenantNS, CreationTimestamp: t1},
 		Spec: v1alpha1.EgressProxySpec{
 			Default:  true,
 			Workload: &v1alpha1.ProxyWorkloadSpec{Image: "img:1", ProxyPort: 7891},
@@ -422,11 +471,11 @@ func TestPolicyStoreDeterministicDefaultsAndTrimTransform(t *testing.T) {
 	store.UpsertEgressProxy(epOlder)
 
 	snap := store.Load()
-	if snap.DefaultByNS["tenant-a"] == nil || snap.DefaultByNS["tenant-a"].Name != testOlderProxy {
-		t.Fatalf("expected earliest-created %q to win default tie-break, got %+v", testOlderProxy, snap.DefaultByNS["tenant-a"])
+	if snap.DefaultByNS[testTenantNS] == nil || snap.DefaultByNS[testTenantNS].Name != testOlderProxy {
+		t.Fatalf("expected earliest-created %q to win default tie-break, got %+v", testOlderProxy, snap.DefaultByNS[testTenantNS])
 	}
-	if len(snap.DefaultConflicts["tenant-a"]) != 2 {
-		t.Fatalf("expected 2 conflicting defaults recorded, got %v", snap.DefaultConflicts["tenant-a"])
+	if len(snap.DefaultConflicts[testTenantNS]) != 2 {
+		t.Fatalf("expected 2 conflicting defaults recorded, got %v", snap.DefaultConflicts[testTenantNS])
 	}
 
 	// Switching mode updates metrics sample cleanly without retaining the old mode.
@@ -447,5 +496,22 @@ func TestPolicyStoreDeterministicDefaultsAndTrimTransform(t *testing.T) {
 	}
 	if modesForZeta != 1 {
 		t.Fatalf("expected exactly 1 metric sample for zeta after mode switch, got %d", modesForZeta)
+	}
+
+	// Redundant identical UpsertEgressProxy must not allocate/publish a new snapshot.
+	snapStable := store.Load()
+	store.UpsertEgressProxy(epOlder)
+	if store.Load() != snapStable {
+		t.Fatal("expected identical UpsertEgressProxy to short-circuit without republishing snapshot")
+	}
+
+	// Delete callback fires with deleted (namespace, name).
+	var deletedNS, deletedName string
+	store.SetOnProxyDeleted(func(ns, name string) {
+		deletedNS, deletedName = ns, name
+	})
+	store.DeleteEgressProxy(testTenantNS, testOlderProxy)
+	if deletedNS != testTenantNS || deletedName != testOlderProxy {
+		t.Fatalf("expected onProxyDeleted(%s, %s), got (%s, %s)", testTenantNS, testOlderProxy, deletedNS, deletedName)
 	}
 }
